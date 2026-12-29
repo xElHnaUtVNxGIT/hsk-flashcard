@@ -1263,11 +1263,31 @@
   }
 
   // ---- GitHub Contents REST API (for iPhone PWA 2-way Sync) ----
+  function stableCoreSignature(d) {
+    if (!d || typeof d !== 'object') return '';
+    const sortObj = (obj) => {
+      if (Array.isArray(obj)) return obj.map(sortObj);
+      if (obj && typeof obj === 'object') {
+        const out = {};
+        Object.keys(obj)
+          .sort()
+          .forEach((k) => {
+            out[k] = sortObj(obj[k]);
+          });
+        return out;
+      }
+      return obj;
+    };
+    return JSON.stringify(sortObj({ records: d.records || {}, radicalStats: d.radicalStats || {} }));
+  }
+
   async function ghFetchFile(cfg, path) {
     const encodedPath = path.split('/').map(encodeURIComponent).join('/');
-    const url = `https://api.github.com/repos/${cfg.repo}/contents/${encodedPath}?ref=${encodeURIComponent(cfg.branch)}`;
+    // NOTE: Do NOT pass `cache: 'no-store'` here! WebKit/iOS Safari turns it into a
+    // `Cache-Control` header which GitHub's CORS Access-Control-Allow-Headers rejects!
+    // Use a timestamp query parameter instead to bypass cache cleanly on all browsers.
+    const url = `https://api.github.com/repos/${cfg.repo}/contents/${encodedPath}?ref=${encodeURIComponent(cfg.branch)}&_t=${Date.now()}`;
     const res = await fetch(url, {
-      cache: 'no-store',
       headers: {
         Authorization: `Bearer ${cfg.token}`,
         Accept: 'application/vnd.github+json'
@@ -1276,7 +1296,7 @@
     if (res.status === 404) return { exists: false, sha: null, content: '' };
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
-      throw new Error(`GitHub ${res.status}: ${errText.slice(0, 140)}`);
+      throw new Error(`GitHub ${res.status}: ${errText.slice(0, 160)}`);
     }
     const data = await res.json();
     return {
@@ -1362,10 +1382,8 @@
     saveLocalProgress(merged, false);
 
     // Check if we should push progress.json & progress.md back to GitHub
-    const stripTime = (d) =>
-      JSON.stringify({ records: d.records || {}, radicalStats: d.radicalStats || {} });
     const needsPush =
-      !remoteProg || meta.dirty || stripTime(merged) !== stripTime(remoteProg);
+      !remoteProg || meta.dirty || stableCoreSignature(merged) !== stableCoreSignature(remoteProg);
 
     if (needsPush) {
       const jsonStr = JSON.stringify(merged, null, 2);

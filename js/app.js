@@ -316,6 +316,7 @@
     ghAutoSync: true,
     syncTimerId: null,
     syncInFlight: false,
+    lastSyncError: '',
     queue: [],
     index: 0,
     doneInSession: 0,
@@ -706,6 +707,7 @@
     try {
       const res = await window.BackendAdapter.syncGitHub({ pushWords });
       if (res && res.ok) {
+        app.lastSyncError = '';
         const timeStr = res.lastSyncAt
           ? new Date(res.lastSyncAt).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' })
           : '';
@@ -717,22 +719,26 @@
         return res;
       }
       if (res && res.offline) {
+        app.lastSyncError = res.message || 'Đang offline';
         setSyncButtonState('pending', res.message);
         if (!silent) toast(res.message);
         return res;
       }
       if (res && res.unconfigured) {
+        app.lastSyncError = '';
         setSyncButtonState('idle', 'Bấm để cấu hình đồng bộ GitHub (PC ↔ iPhone)');
         if (!silent) toast(res.message);
         return res;
       }
       const errMsg = (res && (res.error || res.message)) || 'Không rõ lỗi';
+      app.lastSyncError = errMsg;
       setSyncButtonState('error', errMsg);
       if (!silent) toast(`Lỗi đồng bộ: ${errMsg}`);
       return res;
     } catch (err) {
-      setSyncButtonState('error', err.message || 'Lỗi kết nối GitHub');
-      if (!silent) toast(`Lỗi đồng bộ GitHub: ${err.message}`);
+      app.lastSyncError = err.message || 'Lỗi kết nối GitHub';
+      setSyncButtonState('error', app.lastSyncError);
+      if (!silent) toast(`Lỗi đồng bộ GitHub: ${app.lastSyncError}`);
       return null;
     } finally {
       app.syncInFlight = false;
@@ -2299,7 +2305,10 @@
 
     const box = document.getElementById('syncStatusBox');
     box.classList.remove('ok', 'warn', 'bad');
-    if (!app.ghConfigured) {
+    if (app.lastSyncError) {
+      box.classList.add('bad');
+      box.textContent = `✗ Lỗi đồng bộ gần nhất: ${app.lastSyncError}`;
+    } else if (!app.ghConfigured) {
       box.textContent = 'Chưa cấu hình GitHub. Nhập tên repo và Fine-Grained Token để bật đồng bộ 2 chiều PC ↔ iPhone.';
     } else if (cfg.dirty) {
       box.classList.add('warn');
