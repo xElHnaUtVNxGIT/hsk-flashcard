@@ -1301,7 +1301,75 @@ kbd {
   border-color: var(--text);
 }
 
+/* Multi-Deck Selector, Manager & Stats Toolbar */
+.deck-select {
+  max-width: 175px;
+  font-weight: 500;
+}
+
+.deck-manager-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.deck-editor-select {
+  flex: 1;
+  min-width: 160px;
+  padding: 7px 10px;
+}
+
+.new-deck-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--subtle);
+  border: 1px solid var(--border);
+}
+
+.stats-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.stats-search-input {
+  flex: 1;
+  min-width: 180px;
+  max-width: 320px;
+  padding: 6px 10px;
+  font-size: 13px;
+}
+
+.stats-pager {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.deck-chip {
+  display: inline-block;
+  margin-left: 5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-family: var(--font-sans);
+  font-size: 10.5px;
+  font-weight: 500;
+  background: var(--subtle);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  vertical-align: middle;
+}
+
 @media (max-width: 640px) {
+  .deck-select { max-width: 150px; }
   .topbar {
     padding: calc(8px + env(safe-area-inset-top)) 12px 8px;
     height: auto;

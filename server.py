@@ -24,17 +24,20 @@ import random
 import re
 import socket
 import threading
+import time
 import webbrowser
 from datetime import date, datetime, timedelta
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.parse import quote, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 from urllib.request import Request, urlopen
 
 BASE_DIR = Path(__file__).resolve().parent
-WORDS_FILE = BASE_DIR / "HSK 1 3.0.md"
+BASE_DIR_RESOLVED = BASE_DIR.resolve()
+DEFAULT_DECK = "HSK 1 3.0.md"
+WORDS_FILE = BASE_DIR / DEFAULT_DECK
 PROGRESS_JSON = BASE_DIR / "progress.json"
 PROGRESS_V1_BAK = BASE_DIR / "progress.v1.bak.json"
 PROGRESS_MD = BASE_DIR / "progress.md"
@@ -42,11 +45,88 @@ RADICALS_FILE = BASE_DIR / "data" / "radicals.json"
 DICT_VI_FILE = BASE_DIR / "data" / "dict_vi.json"
 GITHUB_SYNC_FILE = BASE_DIR / "github_sync.json"
 
+ALLOWED_STATIC_FILES = {"index.html", "manifest.json", "sw.js"}
+ALLOWED_STATIC_DIRS = {"css", "js", "data", "icons"}
+EXCLUDED_MD_FILES = {
+    "progress.md",
+    "audit_summary.md",
+    "deploy_iphone.md",
+    "readme.md",
+    "changelog.md",
+    "license.md",
+}
+WINDOWS_RESERVED_STEMS = {
+    "con", "prn", "aux", "nul",
+    *(f"com{i}" for i in range(1, 10)),
+    *(f"lpt{i}" for i in range(1, 10)),
+}
+MAX_REQUEST_BODY_BYTES = 10 * 1024 * 1024  # 10 MB safety cap
+
 STATE_LOCK = threading.Lock()
 # In-memory snapshot of last review per (hanzi, skill) to support atomic rating overrides without double counting
 LAST_SNAPSHOTS: dict[tuple[str, str], dict] = {}
 _RADICAL_DB_CACHE: dict | None = None
+_CHAR_RADICALS_CACHE: dict[str, list[dict]] = {}
 _DICT_VI_CACHE: dict[str, str] | None = None
+
+
+def sanitize_deck_filename(name: str | None) -> str | None:
+    """Validate and normalize a deck filename (strictly single-segment *.md inside BASE_DIR)."""
+    raw = str(name or "").strip()
+    if not raw:
+        return None
+    if any(sep in raw for sep in ("/", "\\")) or ".." in raw:
+        return None
+    if not raw.lower().endswith(".md"):
+        raw = f"{raw}.md"
+    if len(raw) > 80 or raw.startswith(".") or raw.endswith(".") or raw.startswith(" "):
+        return None
+    if re.search(r'[<>:"/\\|?*\x00-\x1f]', raw):
+        return None
+    stem = raw[:-3].strip()
+    if not stem or stem.lower() in WINDOWS_RESERVED_STEMS:
+        return None
+    if raw.lower() in EXCLUDED_MD_FILES:
+        return None
+    return raw
+
+
+def deck_label(filename: str) -> str:
+    return filename[:-3] if filename.lower().endswith(".md") else filename
+
+
+def natural_deck_key(filename: str) -> list:
+    return [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r"(\d+)", filename)]
+
+
+def list_local_decks() -> list[str]:
+    decks = []
+    try:
+        for p in BASE_DIR.iterdir():
+            if not p.is_file():
+                continue
+            name = p.name
+            if not name.lower().endswith(".md") or name.startswith("."):
+                continue
+            if name.lower() in EXCLUDED_MD_FILES:
+                continue
+            if sanitize_deck_filename(name):
+                decks.append(name)
+    except Exception:
+        pass
+    if not decks:
+        return [DEFAULT_DECK]
+    decks.sort(key=natural_deck_key)
+    return decks
+
+
+def deck_path(filename: str) -> Path:
+    clean = sanitize_deck_filename(filename)
+    if not clean:
+        raise ValueError("Tên bộ từ không hợp lệ")
+    target = (BASE_DIR / clean).resolve()
+    target.relative_to(BASE_DIR_RESOLVED)
+    return target
 
 
 def load_dict_vi() -> dict[str, str]:
@@ -115,12 +195,16 @@ SINGLE_STROKE_RADS = {"一", "丨", "丿", "丶", "乙", "乚", "亅"}
 
 
 def extract_char_radicals(ch: str) -> list[dict]:
-    """Return all composing radicals of a character (primary first, followed by secondary radicals)."""
+    """Return all composing radicals of a character (memoized for multi-thousand-word decks)."""
+    cached = _CHAR_RADICALS_CACHE.get(ch)
+    if cached is not None:
+        return cached
     db = load_radical_db()
     rads = db["radicals"]
     chars_db = db["chars"]
     entry = chars_db.get(ch)
     if not entry:
+        _CHAR_RADICALS_CACHE[ch] = []
         return []
 
     primary = entry[0]
@@ -186,6 +270,7 @@ def extract_char_radicals(ch: str) -> list[dict]:
                         add_rad(sub_rad, is_primary=False)
 
     walk(ch, 0)
+    _CHAR_RADICALS_CACHE[ch] = found
     return found
 
 
@@ -407,9 +492,9 @@ def looks_like_pinyin(text: str) -> bool:
     return bool(PINYIN_RE.match(s))
 
 
-def parse_words_markdown() -> list[dict]:
+def parse_words_from_text(text: str, deck_name: str = DEFAULT_DECK) -> list[dict]:
     """
-    Read HSK 1 3.0.md live.
+    Parse vocabulary lines from a Markdown deck string.
     Supports:
       - Hanzi
       - Hanzi：pinyin
@@ -417,14 +502,13 @@ def parse_words_markdown() -> list[dict]:
       - Hanzi：pinyin：nghĩa
       - Pipe syntax: Hanzi | nghĩa  or  Hanzi | pinyin | nghĩa
     """
-    if not WORDS_FILE.exists():
+    if not text:
         return []
 
-    text = WORDS_FILE.read_text(encoding="utf-8-sig")
     words = []
     seen = set()
 
-    for raw_line in text.splitlines():
+    for raw_line in text.lstrip("\ufeff").splitlines():
         line = raw_line.strip()
         if not line:
             continue
@@ -470,9 +554,63 @@ def parse_words_markdown() -> list[dict]:
         if not hanzi or hanzi in seen:
             continue
         seen.add(hanzi)
-        words.append({"hanzi": hanzi, "manualPinyin": manual_pinyin, "meaning": meaning})
+        words.append(
+            {
+                "hanzi": hanzi,
+                "manualPinyin": manual_pinyin,
+                "meaning": meaning,
+                "deck": deck_name,
+                "decks": [deck_name],
+            }
+        )
 
     return words
+
+
+def parse_all_decks() -> tuple[list[dict], list[dict]]:
+    """Read all local *.md decks in natural order, deduplicating by Hanzi while preserving deck membership."""
+    deck_names = list_local_decks()
+    all_words: list[dict] = []
+    by_hanzi: dict[str, dict] = {}
+    deck_summaries: list[dict] = []
+
+    for dname in deck_names:
+        fpath = BASE_DIR / dname
+        text = fpath.read_text(encoding="utf-8-sig") if fpath.exists() else ""
+        deck_words = parse_words_from_text(text, dname)
+        deck_summaries.append(
+            {
+                "id": dname,
+                "label": deck_label(dname),
+                "wordCount": len(deck_words),
+            }
+        )
+        for item in deck_words:
+            hz = item["hanzi"]
+            existing = by_hanzi.get(hz)
+            if existing is None:
+                by_hanzi[hz] = item
+                all_words.append(item)
+            else:
+                if dname not in existing["decks"]:
+                    existing["decks"].append(dname)
+                if not existing["manualPinyin"] and item["manualPinyin"]:
+                    existing["manualPinyin"] = item["manualPinyin"]
+                if not existing["meaning"] and item["meaning"]:
+                    existing["meaning"] = item["meaning"]
+
+    return all_words, deck_summaries
+
+
+def parse_words_markdown(deck: str | None = None) -> list[dict]:
+    """Read words from all decks (default / '__ALL__') or a specific sanitized deck filename."""
+    all_words, _ = parse_all_decks()
+    if not deck or deck == "__ALL__":
+        return all_words
+    clean = sanitize_deck_filename(deck)
+    if not clean:
+        return all_words
+    return [w for w in all_words if clean in w.get("decks", [])]
 
 
 # ---- FSRS Math Helpers ----
@@ -562,6 +700,7 @@ def default_skill() -> dict:
         "intervalDays": 0,
         "nextReviewAt": iso_now(),
         "lastReviewedAt": None,
+        "resetAt": None,
         "lastRating": None,
         "lastLapseDay": None,
         "pendingRetry": False,
@@ -860,14 +999,23 @@ def status_label(status: str) -> str:
     }.get(status, "Chưa học")
 
 
+def serialize_progress_json(data: dict) -> str:
+    """Use compact JSON automatically at >= 500 records to stay well below size/bandwidth limits."""
+    rec_count = len(data.get("records", {})) if isinstance(data, dict) else 0
+    if rec_count >= 500:
+        return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    return json.dumps(data, ensure_ascii=False, indent=2)
+
+
 def save_progress(data: dict, active_words: list[dict]) -> None:
     data.pop("_migrated", None)
     data["version"] = 2
     data["updatedAt"] = iso_now()
-    data["sourceFile"] = WORDS_FILE.name
+    deck_names = list_local_decks()
+    data["sourceFile"] = ", ".join(deck_names) if len(deck_names) > 1 else deck_names[0]
 
     tmp_json = PROGRESS_JSON.with_suffix(".json.tmp")
-    tmp_json.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp_json.write_text(serialize_progress_json(data), encoding="utf-8")
     os.replace(tmp_json, PROGRESS_JSON)
 
     # Generate human-readable E:\HSK\progress.md
@@ -964,7 +1112,7 @@ def save_progress(data: dict, active_words: list[dict]) -> None:
         "# Thống kê học từ vựng — HSK 1 3.0 (FSRS v2)",
         "",
         f"- **Cập nhật lần cuối**: `{current_dt.strftime('%Y-%m-%d %H:%M:%S')}`",
-        f"- **File nguồn**: `{WORDS_FILE.name}` (hỗ trợ `Chữ Hán`, `Chữ Hán：pinyin`, `Chữ Hán：pinyin：nghĩa` hoặc `Chữ Hán | nghĩa`)",
+        f"- **File nguồn**: `{data.get('sourceFile') or WORDS_FILE.name}` (hỗ trợ `Chữ Hán`, `Chữ Hán：pinyin`, `Chữ Hán：pinyin：nghĩa` hoặc `Chữ Hán | nghĩa`)",
         f"- **Tổng số từ**: **{total}** | **Đã nắm vững (cả Đọc & Viết)**: **{mastered}** | **Đang học**: **{learning}** | **Chưa học**: **{new_count}** | **Thẻ kỹ năng đến hạn**: **{due_skills}** | **Từ hay quên (⚠)**: **{leech_count}**",
         f"- **Dự báo 3 ngày tới**: {' | '.join(forecast_parts)}",
         "",
@@ -981,16 +1129,24 @@ def save_progress(data: dict, active_words: list[dict]) -> None:
     os.replace(tmp_md, PROGRESS_MD)
 
 
-def build_state_payload() -> dict:
+def build_state_payload(selected_deck: str | None = None) -> dict:
     with STATE_LOCK:
-        active_words = parse_words_markdown()
+        all_words, deck_summaries = parse_all_decks()
+        clean_deck = sanitize_deck_filename(selected_deck) if selected_deck and selected_deck != "__ALL__" else None
+        if clean_deck and any(d["id"] == clean_deck for d in deck_summaries):
+            active_words = [w for w in all_words if clean_deck in w.get("decks", [])]
+            active_deck_id = clean_deck
+        else:
+            active_words = all_words
+            active_deck_id = "__ALL__"
+
         data = load_progress()
         records = data.setdefault("records", {})
         current_dt = now_local()
         changed = bool(data.pop("_migrated", False)) or not PROGRESS_JSON.exists() or not PROGRESS_MD.exists()
 
-        merged = []
-        for idx, w in enumerate(active_words, start=1):
+        # Ensure all words across all decks have normalized records
+        for w in all_words:
             hz = w["hanzi"]
             manual_py = w["manualPinyin"]
             manual_meaning = w["meaning"]
@@ -1014,6 +1170,13 @@ def build_state_payload() -> dict:
                         rec["meaning"] = auto_m
                         changed = True
 
+        merged = []
+        for idx, w in enumerate(active_words, start=1):
+            hz = w["hanzi"]
+            manual_py = w["manualPinyin"]
+            manual_meaning = w["meaning"]
+            rec = records.get(hz) or default_record(hz, manual_py, manual_meaning)
+
             r_sk = enrich_skill(rec["skills"]["read"], current_dt)
             w_sk = enrich_skill(rec["skills"]["write"], current_dt)
             word_status = compute_word_status(rec)
@@ -1027,6 +1190,8 @@ def build_state_payload() -> dict:
                 {
                     "hanzi": hz,
                     "fileOrder": idx,
+                    "deck": w.get("deck", DEFAULT_DECK),
+                    "decks": w.get("decks", [DEFAULT_DECK]),
                     "pinyin": manual_py or rec.get("pinyin", ""),
                     "hasManualPinyin": bool(manual_py),
                     "meaning": manual_meaning or rec.get("meaning", ""),
@@ -1045,11 +1210,13 @@ def build_state_payload() -> dict:
             )
 
         if changed:
-            save_progress(data, active_words)
+            save_progress(data, all_words)
 
         return {
             "version": 2,
-            "sourceFile": str(WORDS_FILE),
+            "sourceFile": str(BASE_DIR / active_deck_id) if active_deck_id != "__ALL__" else str(BASE_DIR),
+            "activeDeck": active_deck_id,
+            "decks": deck_summaries,
             "progressJson": str(PROGRESS_JSON),
             "progressMd": str(PROGRESS_MD),
             "serverTime": iso_now(),
@@ -1082,6 +1249,7 @@ def _apply_fsrs_to_skill(
 
     sk["attempts"] = int(sk.get("attempts", 0)) + 1
     sk["lastReviewedAt"] = current_dt.isoformat(timespec="seconds")
+    sk["resetAt"] = None
     sk["lastRating"] = rating
 
     # Case 1: Forgot (Again = 1)
@@ -1238,12 +1406,14 @@ def apply_review(
     practice_only: bool = False,
     override: bool = False,
     char_stats: list[dict] | None = None,
+    deck: str | None = None,
 ) -> dict:
     if skill not in ("read", "write"):
         skill = "write" if skill == "pinyin-to-hanzi" else "read"
 
     with STATE_LOCK:
-        active_words = parse_words_markdown()
+        all_words = parse_words_markdown()
+        scoped_words = parse_words_markdown(deck) if deck and deck != "__ALL__" else all_words
         data = load_progress()
         records = data.setdefault("records", {})
         rec = records.get(hanzi) or default_record(hanzi)
@@ -1264,7 +1434,7 @@ def apply_review(
                 "wordStatus": compute_word_status(rec),
                 "skillRecord": enrich_skill(rec["skills"][skill], current_dt),
                 "skills": {"read": r_sk, "write": w_sk},
-                "radicals": build_radical_summary(active_words, data),
+                "radicals": build_radical_summary(scoped_words, data),
             }
 
         if override and key in LAST_SNAPSHOTS:
@@ -1281,7 +1451,7 @@ def apply_review(
                 _record_radical_stats(data, char_stats, current_dt)
 
         _apply_fsrs_to_skill(rec["skills"][skill], rating, current_dt, retention, is_retry)
-        save_progress(data, active_words)
+        save_progress(data, all_words)
 
         r_sk = enrich_skill(rec["skills"]["read"], current_dt)
         w_sk = enrich_skill(rec["skills"]["write"], current_dt)
@@ -1300,8 +1470,8 @@ def apply_review(
             "lapses": total_lapses,
             "skillRecord": enrich_skill(rec["skills"][skill], current_dt),
             "skills": {"read": r_sk, "write": w_sk},
-            "radicals": build_radical_summary(active_words, data),
-            "upcoming3Days": build_upcoming_forecast(active_words, data, current_dt, days=3),
+            "radicals": build_radical_summary(scoped_words, data),
+            "upcoming3Days": build_upcoming_forecast(scoped_words, data, current_dt, days=3),
         }
 
 
@@ -1392,12 +1562,18 @@ def reset_word_progress(hanzi: str, skill: str = "all") -> dict:
         data = load_progress()
         records = data.setdefault("records", {})
         old = records.get(hanzi) or default_record(hanzi)
+        reset_ts = iso_now()
         if skill in ("read", "write"):
-            old["skills"][skill] = default_skill()
+            fresh = default_skill()
+            fresh["resetAt"] = reset_ts
+            old["skills"][skill] = fresh
             records[hanzi] = old
             LAST_SNAPSHOTS.pop((hanzi, skill), None)
         else:
-            records[hanzi] = default_record(hanzi, old.get("pinyin", ""), old.get("meaning", ""))
+            rec = default_record(hanzi, old.get("pinyin", ""), old.get("meaning", ""))
+            rec["skills"]["read"]["resetAt"] = reset_ts
+            rec["skills"]["write"]["resetAt"] = reset_ts
+            records[hanzi] = rec
             LAST_SNAPSHOTS.pop((hanzi, "read"), None)
             LAST_SNAPSHOTS.pop((hanzi, "write"), None)
         save_progress(data, active_words)
@@ -1406,8 +1582,54 @@ def reset_word_progress(hanzi: str, skill: str = "all") -> dict:
 
 # ---- GitHub 2-Way Conflict-Free Sync (PC <-> GitHub <-> iPhone PWA) ----
 
+class GitHubConflictError(RuntimeError):
+    """Raised when GitHub Contents API returns HTTP 409 (stale SHA race condition)."""
+
+
 def _text_hash(text: str) -> str:
     return hashlib.sha256((text or "").strip().encode("utf-8")).hexdigest()[:16]
+
+
+def _extract_md_line_key(line: str) -> str:
+    s = (line or "").strip()
+    if not s or re.match(r"^#{1,6}\s", s) or re.match(r"^[-*_]{3,}$", s) or s.startswith(">") or s.startswith("<!--"):
+        return ""
+    s = re.sub(r"^(?:[-*+]\s+(?:\[[ xX]\]\s+)?|\d+[.)]\s+)", "", s).strip()
+    s = s.replace("**", "").strip()
+    if not s:
+        return ""
+    return re.split(r"[:：|]", s, maxsplit=1)[0].strip()
+
+
+def merge_words_markdown(local_text: str, remote_text: str) -> str:
+    """Line-level union merge for HSK 1 3.0.md when both devices edited before syncing."""
+    local_lines = [l.rstrip() for l in (local_text or "").lstrip("\ufeff").splitlines()]
+    remote_lines = [l.rstrip() for l in (remote_text or "").lstrip("\ufeff").splitlines()]
+    out_lines = list(local_lines)
+    key_to_idx: dict[str, int] = {}
+    for idx, ln in enumerate(out_lines):
+        k = _extract_md_line_key(ln)
+        if k and k not in key_to_idx:
+            key_to_idx[k] = idx
+
+    for rln in remote_lines:
+        rs = rln.strip()
+        if not rs:
+            continue
+        rk = _extract_md_line_key(rs)
+        if not rk:
+            continue
+        if rk not in key_to_idx:
+            key_to_idx[rk] = len(out_lines)
+            out_lines.append(rs)
+        else:
+            li = key_to_idx[rk]
+            # Prefer annotated line (with pinyin/meaning) over bare Hanzi
+            if not re.search(r"[:：|]", out_lines[li]) and re.search(r"[:：|]", rs):
+                out_lines[li] = rs
+
+    cleaned = "\n".join(out_lines).strip()
+    return (cleaned + "\n") if cleaned else ""
 
 
 def load_github_config() -> dict:
@@ -1418,6 +1640,9 @@ def load_github_config() -> dict:
         "autoSync": True,
         "lastSyncAt": None,
         "lastWordsHash": None,
+        "lastDeckHashes": {},
+        "deletedDecks": [],
+        "reportDirty": False,
     }
     if not GITHUB_SYNC_FILE.exists():
         return default_cfg
@@ -1427,6 +1652,13 @@ def load_github_config() -> dict:
             default_cfg.update(raw)
     except Exception:
         pass
+    if not isinstance(default_cfg.get("lastDeckHashes"), dict):
+        default_cfg["lastDeckHashes"] = {}
+    # Migrate legacy single-file lastWordsHash into lastDeckHashes
+    if default_cfg.get("lastWordsHash") and DEFAULT_DECK not in default_cfg["lastDeckHashes"]:
+        default_cfg["lastDeckHashes"][DEFAULT_DECK] = default_cfg["lastWordsHash"]
+    if not isinstance(default_cfg.get("deletedDecks"), list):
+        default_cfg["deletedDecks"] = []
     return default_cfg
 
 
@@ -1436,6 +1668,8 @@ def save_github_config(patch: dict) -> dict:
         repo = str(patch.get("repo", "")).strip()
         repo = re.sub(r"^https?://github\.com/", "", repo, flags=re.IGNORECASE)
         repo = re.sub(r"\.git$", "", repo, flags=re.IGNORECASE).strip("/")
+        if repo and not re.match(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", repo):
+            raise ValueError("Định dạng repo không hợp lệ (cần dạng owner/repo)")
         cfg["repo"] = repo
     if "branch" in patch:
         cfg["branch"] = str(patch.get("branch", "main")).strip() or "main"
@@ -1449,6 +1683,12 @@ def save_github_config(patch: dict) -> dict:
         cfg["lastSyncAt"] = patch["lastSyncAt"]
     if "lastWordsHash" in patch:
         cfg["lastWordsHash"] = patch["lastWordsHash"]
+    if "lastDeckHashes" in patch and isinstance(patch["lastDeckHashes"], dict):
+        cfg["lastDeckHashes"] = patch["lastDeckHashes"]
+    if "deletedDecks" in patch and isinstance(patch["deletedDecks"], list):
+        cfg["deletedDecks"] = list(dict.fromkeys(str(x) for x in patch["deletedDecks"] if x))
+    if "reportDirty" in patch:
+        cfg["reportDirty"] = bool(patch["reportDirty"])
 
     tmp = GITHUB_SYNC_FILE.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1469,13 +1709,17 @@ def public_github_config(cfg: dict) -> dict:
     }
 
 
+def _skill_mutation_ts(sk: dict) -> float:
+    dt_rev = parse_iso(sk.get("lastReviewedAt"))
+    dt_rst = parse_iso(sk.get("resetAt"))
+    return max(dt_rev.timestamp() if dt_rev else 0.0, dt_rst.timestamp() if dt_rst else 0.0)
+
+
 def _pick_newer_skill(sk_a: dict | None, sk_b: dict | None) -> dict:
     a = normalize_skill(sk_a)
     b = normalize_skill(sk_b)
-    dt_a = parse_iso(a.get("lastReviewedAt"))
-    dt_b = parse_iso(b.get("lastReviewedAt"))
-    t_a = dt_a.timestamp() if dt_a else 0.0
-    t_b = dt_b.timestamp() if dt_b else 0.0
+    t_a = _skill_mutation_ts(a)
+    t_b = _skill_mutation_ts(b)
     if t_a != t_b:
         return a if t_a > t_b else b
     att_a = int(a.get("attempts", 0) or 0)
@@ -1544,6 +1788,23 @@ def merge_progress_data(local_data: dict, remote_data: dict) -> dict:
     return merged
 
 
+def _gh_api_get_blob(cfg: dict, sha: str) -> str:
+    """Fetch file content via Git Blobs API (supports files up to 100 MB, breaking the 1 MB Contents API limit)."""
+    url = f"https://api.github.com/repos/{cfg['repo']}/git/blobs/{quote(sha, safe='')}"
+    req = Request(
+        url,
+        headers={
+            "Authorization": f"Bearer {cfg['token']}",
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "HSK-Flashcard-Sync",
+        },
+    )
+    with urlopen(req, timeout=20.0) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+    raw_b64 = payload.get("content", "")
+    return base64.b64decode(raw_b64).decode("utf-8") if raw_b64 else ""
+
+
 def _gh_api_get_file(cfg: dict, path: str) -> dict:
     encoded = "/".join(quote(seg, safe="") for seg in path.split("/"))
     url = f"https://api.github.com/repos/{cfg['repo']}/contents/{encoded}?ref={quote(cfg['branch'], safe='')}"
@@ -1556,15 +1817,88 @@ def _gh_api_get_file(cfg: dict, path: str) -> dict:
         },
     )
     try:
-        with urlopen(req, timeout=10.0) as resp:
+        with urlopen(req, timeout=15.0) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
-        content = base64.b64decode(payload.get("content", "")).decode("utf-8")
-        return {"exists": True, "sha": payload.get("sha"), "content": content}
+        sha = payload.get("sha")
+        raw_b64 = payload.get("content") or ""
+        if raw_b64:
+            content = base64.b64decode(raw_b64).decode("utf-8")
+        elif sha and int(payload.get("size", 0) or 0) > 0:
+            # File > 1 MB: GitHub Contents API omits inline base64 content -> fetch via Git Blobs API
+            content = _gh_api_get_blob(cfg, sha)
+        else:
+            content = ""
+        return {"exists": True, "sha": sha, "content": content}
     except HTTPError as err:
         if err.code == 404:
             return {"exists": False, "sha": None, "content": ""}
         body = err.read().decode("utf-8", errors="ignore")[:180]
         raise RuntimeError(f"GitHub GET {path} ({err.code}): {body}") from err
+
+
+def _gh_api_list_root_decks(cfg: dict) -> list[str]:
+    """List all remote *.md deck files at repo root in a single API call."""
+    url = f"https://api.github.com/repos/{cfg['repo']}/contents?ref={quote(cfg['branch'], safe='')}"
+    req = Request(
+        url,
+        headers={
+            "Authorization": f"Bearer {cfg['token']}",
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "HSK-Flashcard-Sync",
+        },
+    )
+    try:
+        with urlopen(req, timeout=12.0) as resp:
+            items = json.loads(resp.read().decode("utf-8"))
+        if not isinstance(items, list):
+            return []
+        found = []
+        for it in items:
+            if not isinstance(it, dict) or it.get("type") != "file":
+                continue
+            name = str(it.get("name", ""))
+            clean = sanitize_deck_filename(name)
+            if clean and clean == name:
+                found.append(clean)
+        found.sort(key=natural_deck_key)
+        return found
+    except HTTPError as err:
+        if err.code == 404:
+            return []
+        return []
+    except Exception:
+        return []
+
+
+def _gh_api_delete_file(cfg: dict, path: str, message: str, sha: str) -> dict:
+    encoded = "/".join(quote(seg, safe="") for seg in path.split("/"))
+    url = f"https://api.github.com/repos/{cfg['repo']}/contents/{encoded}"
+    body_obj = {
+        "message": message,
+        "sha": sha,
+        "branch": cfg["branch"],
+    }
+    req = Request(
+        url,
+        data=json.dumps(body_obj).encode("utf-8"),
+        method="DELETE",
+        headers={
+            "Authorization": f"Bearer {cfg['token']}",
+            "Accept": "application/vnd.github+json",
+            "Content-Type": "application/json",
+            "User-Agent": "HSK-Flashcard-Sync",
+        },
+    )
+    try:
+        with urlopen(req, timeout=12.0) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except HTTPError as err:
+        if err.code == 404:
+            return {}
+        body = err.read().decode("utf-8", errors="ignore")[:180]
+        if err.code == 409:
+            raise GitHubConflictError(f"GitHub DELETE {path} (409 Conflict): {body}") from err
+        raise RuntimeError(f"GitHub DELETE {path} ({err.code}): {body}") from err
 
 
 def _gh_api_put_file(cfg: dict, path: str, content: str, message: str, sha: str | None = None) -> dict:
@@ -1589,63 +1923,105 @@ def _gh_api_put_file(cfg: dict, path: str, content: str, message: str, sha: str 
         },
     )
     try:
-        with urlopen(req, timeout=12.0) as resp:
+        with urlopen(req, timeout=20.0) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except HTTPError as err:
         body = err.read().decode("utf-8", errors="ignore")[:180]
+        if err.code == 409:
+            raise GitHubConflictError(f"GitHub PUT {path} (409 Conflict): {body}") from err
         raise RuntimeError(f"GitHub PUT {path} ({err.code}): {body}") from err
 
 
-def sync_with_github(push_words: bool = False) -> dict:
-    cfg = load_github_config()
-    if not cfg.get("repo") or not cfg.get("token"):
-        return {"ok": False, "unconfigured": True, "message": "Chưa cấu hình GitHub Repo / Token"}
-
-    # 1. Sync HSK 1 3.0.md
-    remote_words = _gh_api_get_file(cfg, WORDS_FILE.name)
-    local_words_text = WORDS_FILE.read_text(encoding="utf-8-sig") if WORDS_FILE.exists() else ""
-    local_hash = _text_hash(local_words_text)
-    last_hash = cfg.get("lastWordsHash")
+def _sync_with_github_once(cfg: dict, push_words: bool = False, include_report: bool = True) -> dict:
+    # 1. Discover & sync ALL *.md decks (PC <-> GitHub) with 3-way hash & concurrent line-union merge
+    deck_hashes = dict(cfg.get("lastDeckHashes") or {})
+    deleted_decks = set(cfg.get("deletedDecks") or [])
+    local_decks = [d for d in list_local_decks() if (BASE_DIR / d).exists()]
+    remote_decks = _gh_api_list_root_decks(cfg)
+    all_deck_names = sorted(set(local_decks) | set(remote_decks) | {DEFAULT_DECK}, key=natural_deck_key)
 
     words_pushed = False
     words_pulled = False
-    if last_hash is None and not push_words and remote_words["exists"] and remote_words["content"].strip():
-        # First-time PC sync: merge union of local & remote lines so words added on iPhone are never overwritten
-        if remote_words["content"].strip() != local_words_text.strip():
-            local_lines = [l.rstrip() for l in local_words_text.splitlines() if l.strip()]
-            seen_hz = {re.split(r"[:：|]", l, maxsplit=1)[0].strip() for l in local_lines}
-            added_from_remote = []
-            for rl in remote_words["content"].splitlines():
-                rs = rl.strip()
-                if not rs:
-                    continue
-                rhz = re.split(r"[:：|]", rs, maxsplit=1)[0].strip()
-                if rhz and rhz not in seen_hz:
-                    seen_hz.add(rhz)
-                    added_from_remote.append(rs)
-            if added_from_remote:
-                merged_text = "\n".join(local_lines + added_from_remote) + "\n"
-                tmp_w = WORDS_FILE.with_suffix(".md.tmp")
-                tmp_w.write_text(merged_text, encoding="utf-8")
-                os.replace(tmp_w, WORDS_FILE)
-                local_words_text = merged_text
-                local_hash = _text_hash(local_words_text)
-                words_pulled = True
-            if local_words_text.strip() != remote_words["content"].strip():
-                _gh_api_put_file(cfg, WORDS_FILE.name, local_words_text, "sync(pc): merge HSK 1 3.0.md", remote_words["sha"])
+
+    # Propagate explicit local deck deletions to GitHub first
+    for del_name in list(deleted_decks):
+        clean_del = sanitize_deck_filename(del_name)
+        if not clean_del or (BASE_DIR / clean_del).exists():
+            deleted_decks.discard(del_name)
+            continue
+        if clean_del in remote_decks:
+            rfile = _gh_api_get_file(cfg, clean_del)
+            if rfile["exists"] and rfile["sha"]:
+                _gh_api_delete_file(cfg, clean_del, f"sync(pc): delete deck {clean_del}", rfile["sha"])
                 words_pushed = True
-    else:
-        local_words_changed = bool(local_words_text.strip()) and (push_words or local_hash != last_hash)
-        if local_words_changed and (not remote_words["exists"] or remote_words["content"].strip() != local_words_text.strip()):
-            _gh_api_put_file(cfg, WORDS_FILE.name, local_words_text, "sync(pc): update HSK 1 3.0.md", remote_words["sha"])
-            words_pushed = True
-        elif remote_words["exists"] and remote_words["content"].strip() and remote_words["content"].strip() != local_words_text.strip():
-            tmp_w = WORDS_FILE.with_suffix(".md.tmp")
-            tmp_w.write_text(remote_words["content"], encoding="utf-8")
-            os.replace(tmp_w, WORDS_FILE)
-            local_words_text = remote_words["content"]
-            local_hash = _text_hash(local_words_text)
+        deck_hashes.pop(clean_del, None)
+        deleted_decks.discard(del_name)
+        if clean_del in all_deck_names:
+            all_deck_names.remove(clean_del)
+
+    for dname in all_deck_names:
+        dpath = BASE_DIR / dname
+        local_exists = dpath.exists()
+        local_text = dpath.read_text(encoding="utf-8-sig") if local_exists else ""
+        remote_file = _gh_api_get_file(cfg, dname)
+        remote_exists = remote_file["exists"]
+        remote_text = remote_file["content"] if remote_exists else ""
+
+        if not local_exists and not remote_exists:
+            continue
+
+        local_hash = _text_hash(local_text)
+        remote_hash = _text_hash(remote_text)
+        base_hash = deck_hashes.get(dname)
+
+        if not local_exists and remote_exists:
+            tmp_w = dpath.with_suffix(".md.tmp")
+            tmp_w.write_text(remote_text, encoding="utf-8")
+            os.replace(tmp_w, dpath)
+            local_hash = remote_hash
             words_pulled = True
+        elif local_exists and not remote_exists:
+            # Push newly created local deck (even if empty, or with content)
+            _gh_api_put_file(cfg, dname, local_text, f"sync(pc): add {dname}", None)
+            words_pushed = True
+        elif local_hash != remote_hash:
+            has_local = bool(local_text.strip())
+            has_remote = bool(remote_text.strip())
+            if not has_local and has_remote:
+                tmp_w = dpath.with_suffix(".md.tmp")
+                tmp_w.write_text(remote_text, encoding="utf-8")
+                os.replace(tmp_w, dpath)
+                local_hash = remote_hash
+                words_pulled = True
+            elif has_local and not has_remote:
+                _gh_api_put_file(cfg, dname, local_text, f"sync(pc): update {dname}", remote_file["sha"])
+                words_pushed = True
+            elif has_local and has_remote:
+                local_changed = (base_hash is not None and local_hash != base_hash) or push_words
+                remote_changed = base_hash is not None and remote_hash != base_hash
+                if base_hash is None or (local_changed and remote_changed):
+                    merged_text = merge_words_markdown(local_text, remote_text)
+                    if merged_text.strip() != local_text.strip():
+                        tmp_w = dpath.with_suffix(".md.tmp")
+                        tmp_w.write_text(merged_text, encoding="utf-8")
+                        os.replace(tmp_w, dpath)
+                        local_text = merged_text
+                        words_pulled = True
+                    local_hash = _text_hash(local_text)
+                    if local_text.strip() != remote_text.strip():
+                        _gh_api_put_file(cfg, dname, local_text, f"sync(pc): merge {dname}", remote_file["sha"])
+                        words_pushed = True
+                elif local_changed:
+                    _gh_api_put_file(cfg, dname, local_text, f"sync(pc): update {dname}", remote_file["sha"])
+                    words_pushed = True
+                else:
+                    tmp_w = dpath.with_suffix(".md.tmp")
+                    tmp_w.write_text(remote_text, encoding="utf-8")
+                    os.replace(tmp_w, dpath)
+                    local_hash = remote_hash
+                    words_pulled = True
+
+        deck_hashes[dname] = local_hash
 
     # 2. Fetch remote progress.json & merge conflict-free with local E:\HSK\progress.json
     remote_prog_file = _gh_api_get_file(cfg, PROGRESS_JSON.name)
@@ -1676,20 +2052,51 @@ def sync_with_github(push_words: bool = False) -> dict:
     pushed_progress = False
     if _core_sig(merged) != _core_sig(remote_prog):
         _gh_api_put_file(cfg, PROGRESS_JSON.name, merged_json_text, "sync(pc): update FSRS progress.json", remote_prog_file["sha"])
-        remote_md_file = _gh_api_get_file(cfg, PROGRESS_MD.name)
-        _gh_api_put_file(cfg, PROGRESS_MD.name, merged_md_text, "sync(pc): update progress.md report", remote_md_file["sha"])
         pushed_progress = True
 
+    report_dirty = bool(cfg.get("reportDirty", False)) or pushed_progress or words_pushed
+    report_pushed = False
+    if include_report and report_dirty:
+        remote_md_file = _gh_api_get_file(cfg, PROGRESS_MD.name)
+        if not remote_md_file["exists"] or remote_md_file["content"].strip() != merged_md_text.strip():
+            _gh_api_put_file(cfg, PROGRESS_MD.name, merged_md_text, "sync(pc): update progress.md report", remote_md_file["sha"])
+            report_pushed = True
+        report_dirty = False
+
     now_str = iso_now()
-    save_github_config({"lastSyncAt": now_str, "lastWordsHash": local_hash})
+    save_github_config(
+        {
+            "lastSyncAt": now_str,
+            "lastWordsHash": deck_hashes.get(DEFAULT_DECK),
+            "lastDeckHashes": deck_hashes,
+            "deletedDecks": list(deleted_decks),
+            "reportDirty": report_dirty,
+        }
+    )
 
     return {
         "ok": True,
         "wordsPushed": words_pushed,
         "wordsPulled": words_pulled,
         "progressPushed": pushed_progress,
+        "reportPushed": report_pushed,
+        "decks": list_local_decks(),
         "lastSyncAt": now_str,
     }
+
+
+def sync_with_github(push_words: bool = False, include_report: bool = True) -> dict:
+    cfg = load_github_config()
+    if not cfg.get("repo") or not cfg.get("token"):
+        return {"ok": False, "unconfigured": True, "message": "Chưa cấu hình GitHub Repo / Token"}
+
+    for attempt in range(3):
+        try:
+            return _sync_with_github_once(load_github_config(), push_words=push_words, include_report=include_report)
+        except GitHubConflictError:
+            if attempt >= 2:
+                raise
+            time.sleep(0.35 * (attempt + 1))
 
 
 class FlashcardHandler(SimpleHTTPRequestHandler):
@@ -1701,7 +2108,44 @@ class FlashcardHandler(SimpleHTTPRequestHandler):
 
     def end_headers(self):
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
         super().end_headers()
+
+    def _is_valid_host(self) -> bool:
+        """Prevent DNS Rebinding by enforcing exact localhost / 127.0.0.1 Host header."""
+        host = (self.headers.get("Host") or "").strip().lower()
+        port = self.server.server_port
+        allowed = {f"127.0.0.1:{port}", f"localhost:{port}"}
+        if port == 80:
+            allowed.update({"127.0.0.1", "localhost"})
+        return host in allowed
+
+    def _is_valid_fetch_site(self) -> bool:
+        fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        return not fetch_site or fetch_site in ("same-origin", "none")
+
+    def _is_allowed_static_path(self, raw_path: str) -> bool:
+        """Strict allowlist for static files to prevent leaking secrets (e.g. github_sync.json) or source code."""
+        url_path = urlparse(raw_path).path
+        if url_path in ("", "/"):
+            return True
+        fs_path = Path(self.translate_path(raw_path)).resolve()
+        try:
+            rel = fs_path.relative_to(BASE_DIR_RESOLVED)
+        except ValueError:
+            return False
+        parts_lower = [p.lower() for p in rel.parts]
+        if not parts_lower or any(p.startswith(".") for p in parts_lower):
+            return False
+        if len(parts_lower) == 1:
+            return parts_lower[0] in ALLOWED_STATIC_FILES
+        return parts_lower[0] in ALLOWED_STATIC_DIRS
+
+    def list_directory(self, path):
+        self.send_error(HTTPStatus.FORBIDDEN, "Directory listing disabled")
+        return None
 
     def send_json(self, payload: dict, status: int = 200):
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -1715,29 +2159,79 @@ class FlashcardHandler(SimpleHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0") or 0)
         if length <= 0:
             return {}
+        if length > MAX_REQUEST_BODY_BYTES:
+            raise ValueError("Payload too large")
         raw = self.rfile.read(length)
         return json.loads(raw.decode("utf-8"))
 
+    def do_HEAD(self):
+        if not self._is_valid_host() or not self._is_valid_fetch_site():
+            self.send_error(HTTPStatus.FORBIDDEN, "Invalid Host or cross-site request")
+            return
+        if not self._is_allowed_static_path(self.path):
+            self.send_error(HTTPStatus.FORBIDDEN, "Access denied")
+            return
+        super().do_HEAD()
+
     def do_GET(self):
+        if not self._is_valid_host() or not self._is_valid_fetch_site():
+            self.send_json({"error": "Invalid Host or cross-site request blocked"}, status=HTTPStatus.FORBIDDEN)
+            return
+
         parsed = urlparse(self.path)
+        qs = parse_qs(parsed.query)
         if parsed.path == "/api/state":
             try:
-                self.send_json(build_state_payload())
+                deck_arg = qs.get("deck", [None])[0]
+                self.send_json(build_state_payload(deck_arg))
             except Exception as exc:
                 self.send_json({"error": str(exc)}, status=500)
             return
+        if parsed.path == "/api/decks":
+            _, deck_summaries = parse_all_decks()
+            self.send_json({"ok": True, "decks": deck_summaries})
+            return
         if parsed.path == "/api/words-md":
-            content = WORDS_FILE.read_text(encoding="utf-8-sig") if WORDS_FILE.exists() else ""
-            self.send_json({"ok": True, "content": content})
+            req_deck = qs.get("deck", [None])[0] or DEFAULT_DECK
+            clean = sanitize_deck_filename(req_deck)
+            if not clean:
+                self.send_json({"error": "Tên bộ từ không hợp lệ"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            fpath = BASE_DIR / clean
+            content = fpath.read_text(encoding="utf-8-sig") if fpath.exists() else ""
+            self.send_json({"ok": True, "deck": clean, "label": deck_label(clean), "content": content})
             return
         if parsed.path == "/api/github-config":
             self.send_json(public_github_config(load_github_config()))
             return
+        if parsed.path == "/api/export-progress":
+            with STATE_LOCK:
+                if PROGRESS_JSON.exists():
+                    raw_text = PROGRESS_JSON.read_text(encoding="utf-8")
+                else:
+                    raw_text = json.dumps(load_progress(), ensure_ascii=False, indent=2)
+            encoded = raw_text.encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+            return
+
+        if not self._is_allowed_static_path(self.path):
+            self.send_error(HTTPStatus.FORBIDDEN, "Access denied")
+            return
         super().do_GET()
 
     def do_POST(self):
-        origin = (self.headers.get("Origin") or "").strip()
-        if origin and not re.match(r"^https?://(127\.0\.0\.1|localhost)(:\d+)?$", origin, re.IGNORECASE):
+        if not self._is_valid_host() or not self._is_valid_fetch_site():
+            self.send_json({"error": "Invalid Host or cross-site request blocked"}, status=HTTPStatus.FORBIDDEN)
+            return
+
+        origin = (self.headers.get("Origin") or "").strip().lower()
+        port = self.server.server_port
+        allowed_origins = {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}
+        if origin and origin not in allowed_origins:
             self.send_json({"error": "Cross-origin POST blocked"}, status=HTTPStatus.FORBIDDEN)
             return
 
@@ -1760,6 +2254,7 @@ class FlashcardHandler(SimpleHTTPRequestHandler):
             practice_only = bool(body.get("practiceOnly", False))
             override = bool(body.get("override", False))
             char_stats = body.get("charStats") if isinstance(body.get("charStats"), list) else None
+            deck_arg = body.get("deck")
 
             if not hanzi:
                 self.send_json({"error": "Missing hanzi"}, status=HTTPStatus.BAD_REQUEST)
@@ -1772,6 +2267,7 @@ class FlashcardHandler(SimpleHTTPRequestHandler):
                 practice_only=practice_only,
                 override=override,
                 char_stats=char_stats,
+                deck=deck_arg,
             )
             self.send_json({"ok": True, **result})
             return
@@ -1804,24 +2300,91 @@ class FlashcardHandler(SimpleHTTPRequestHandler):
 
         if parsed.path == "/api/words-md":
             content = str(body.get("content", ""))
+            req_deck = body.get("deck") or DEFAULT_DECK
+            clean = sanitize_deck_filename(req_deck)
+            if not clean:
+                self.send_json({"error": "Tên bộ từ không hợp lệ"}, status=HTTPStatus.BAD_REQUEST)
+                return
             with STATE_LOCK:
-                tmp_w = WORDS_FILE.with_suffix(".md.tmp")
+                target = deck_path(clean)
+                tmp_w = target.with_suffix(".md.tmp")
                 tmp_w.write_text(content, encoding="utf-8")
-                os.replace(tmp_w, WORDS_FILE)
-                active_words = parse_words_markdown()
+                os.replace(tmp_w, target)
+                # Ensure re-created deck is not marked deleted
+                cfg = load_github_config()
+                if clean in (cfg.get("deletedDecks") or []):
+                    save_github_config({"deletedDecks": [d for d in cfg["deletedDecks"] if d != clean]})
+                all_words, deck_summaries = parse_all_decks()
                 data = load_progress()
-                save_progress(data, active_words)
-            self.send_json({"ok": True, "count": len(active_words)})
+                save_progress(data, all_words)
+            self.send_json({"ok": True, "deck": clean, "label": deck_label(clean), "count": len(all_words), "decks": deck_summaries})
+            return
+
+        if parsed.path == "/api/decks":
+            action = str(body.get("action", "")).strip().lower()
+            if action == "create":
+                clean = sanitize_deck_filename(body.get("name"))
+                if not clean:
+                    self.send_json({"error": "Tên bộ từ không hợp lệ (VD: HSK 2 3.0)"}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                with STATE_LOCK:
+                    target = deck_path(clean)
+                    if not target.exists():
+                        init_content = str(body.get("content", ""))
+                        tmp_w = target.with_suffix(".md.tmp")
+                        tmp_w.write_text(init_content, encoding="utf-8")
+                        os.replace(tmp_w, target)
+                    cfg = load_github_config()
+                    if clean in (cfg.get("deletedDecks") or []):
+                        save_github_config({"deletedDecks": [d for d in cfg["deletedDecks"] if d != clean]})
+                    all_words, deck_summaries = parse_all_decks()
+                    save_progress(load_progress(), all_words)
+                self.send_json({"ok": True, "deck": clean, "label": deck_label(clean), "decks": deck_summaries})
+                return
+
+            if action == "delete":
+                clean = sanitize_deck_filename(body.get("deck"))
+                if not clean:
+                    self.send_json({"error": "Tên bộ từ không hợp lệ"}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                with STATE_LOCK:
+                    existing = [d for d in list_local_decks() if (BASE_DIR / d).exists()]
+                    if len(existing) <= 1:
+                        self.send_json({"error": "Không thể xóa bộ từ duy nhất còn lại"}, status=HTTPStatus.BAD_REQUEST)
+                        return
+                    target = deck_path(clean)
+                    if target.exists():
+                        target.unlink()
+                    cfg = load_github_config()
+                    dels = list(cfg.get("deletedDecks") or [])
+                    if clean not in dels:
+                        dels.append(clean)
+                    hashes = dict(cfg.get("lastDeckHashes") or {})
+                    hashes.pop(clean, None)
+                    save_github_config({"deletedDecks": dels, "lastDeckHashes": hashes})
+                    all_words, deck_summaries = parse_all_decks()
+                    save_progress(load_progress(), all_words)
+                self.send_json({"ok": True, "deleted": clean, "decks": deck_summaries})
+                return
+
+            self.send_json({"error": "Invalid deck action"}, status=HTTPStatus.BAD_REQUEST)
             return
 
         if parsed.path == "/api/github-config":
-            saved = save_github_config(body)
+            try:
+                saved = save_github_config(body)
+            except ValueError as exc:
+                self.send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
             self.send_json({"ok": True, **public_github_config(saved)})
             return
 
         if parsed.path == "/api/github-sync":
             try:
-                res = sync_with_github(push_words=bool(body.get("pushWords", False)))
+                res = sync_with_github(
+                    push_words=bool(body.get("pushWords", False)),
+                    include_report=bool(body.get("includeReport", True)),
+                )
                 self.send_json(res)
             except Exception as exc:
                 self.send_json({"ok": False, "error": str(exc)}, status=500)

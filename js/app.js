@@ -306,16 +306,25 @@
   };
 
   // ---- App State ----
+  const STATS_PAGE_SIZE = 50;
   const app = {
     words: [],
+    decks: [],
+    selectedDeck: localStorage.getItem('hsk_selected_deck') || '__ALL__',
+    editorDeck: localStorage.getItem('hsk_editor_deck') || 'HSK 1 3.0.md',
+    homophoneMap: new Map(),
     radicals: [],
     upcoming3Days: [],
     statsTab: 'words', // 'words' | 'radicals'
+    statsQuery: '',
+    statsPage: 1,
     syncTab: 'github', // 'github' | 'words'
     ghConfigured: false,
     ghAutoSync: true,
     syncTimerId: null,
     syncInFlight: false,
+    syncPendingFlush: null,
+    hasUnsyncedReport: false,
     lastSyncError: '',
     queue: [],
     index: 0,
@@ -442,24 +451,32 @@
   /**
    * Anti-priming pass: spaces out cards sharing any Hanzi character (e.g. 你, 好, 你好, 你们)
    * so they do not spoil each other back-to-back in the session queue.
+   * Bounded lookahead window (60 items) keeps runtime O(N) even for 5,000+ words in Unlimited mode.
    */
   function spreadOverlappingItems(items) {
     const pool = items.slice();
     const out = [];
+    const LOOKAHEAD = 60;
     while (pool.length > 0) {
       let pickIdx = 0;
       if (out.length > 0) {
         const prev1 = out[out.length - 1].word.hanzi;
         const prev2 = out.length > 1 ? out[out.length - 2].word.hanzi : '';
-        const farIdx = pool.findIndex(
-          (it) => !sharesHanziChar(it.word.hanzi, prev1) && !sharesHanziChar(it.word.hanzi, prev2)
-        );
-        if (farIdx !== -1) {
-          pickIdx = farIdx;
-        } else {
-          const nonAdjIdx = pool.findIndex((it) => !sharesHanziChar(it.word.hanzi, prev1));
-          if (nonAdjIdx !== -1) pickIdx = nonAdjIdx;
+        const limit = Math.min(pool.length, LOOKAHEAD);
+        let farIdx = -1;
+        let nonAdjIdx = -1;
+        for (let i = 0; i < limit; i++) {
+          const hz = pool[i].word.hanzi;
+          if (!sharesHanziChar(hz, prev1)) {
+            if (nonAdjIdx === -1) nonAdjIdx = i;
+            if (!sharesHanziChar(hz, prev2)) {
+              farIdx = i;
+              break;
+            }
+          }
         }
+        if (farIdx !== -1) pickIdx = farIdx;
+        else if (nonAdjIdx !== -1) pickIdx = nonAdjIdx;
       }
       out.push(pool.splice(pickIdx, 1)[0]);
     }
@@ -691,23 +708,43 @@
     if (title) btn.title = title;
   }
 
-  function scheduleBackgroundSync(pushWords = false) {
+  function scheduleBackgroundSync(pushWords = false, { delayMs = 20000, includeReport = false } = {}) {
     if (!app.ghConfigured || !app.ghAutoSync) return;
+    app.hasUnsyncedReport = true;
     if (app.syncTimerId) clearTimeout(app.syncTimerId);
     app.syncTimerId = setTimeout(() => {
       app.syncTimerId = null;
-      runGitHubSync({ silent: true, pushWords, reloadAfter: false });
-    }, 2200);
+      runGitHubSync({ silent: true, pushWords, reloadAfter: false, includeReport });
+    }, delayMs);
   }
 
-  async function runGitHubSync({ silent = false, pushWords = false, reloadAfter = true } = {}) {
-    if (app.syncInFlight) return null;
+  function flushBackgroundSync({ includeReport = true } = {}) {
+    if (!app.ghConfigured || !app.ghAutoSync) return;
+    if (!app.syncTimerId && !app.hasUnsyncedReport) return;
+    if (app.syncTimerId) {
+      clearTimeout(app.syncTimerId);
+      app.syncTimerId = null;
+    }
+    runGitHubSync({ silent: true, pushWords: false, reloadAfter: false, includeReport });
+  }
+
+  async function runGitHubSync({ silent = false, pushWords = false, reloadAfter = true, includeReport = true } = {}) {
+    if (app.syncInFlight) {
+      app.syncPendingFlush = {
+        silent: app.syncPendingFlush ? app.syncPendingFlush.silent && silent : silent,
+        pushWords: Boolean((app.syncPendingFlush && app.syncPendingFlush.pushWords) || pushWords),
+        reloadAfter: Boolean((app.syncPendingFlush && app.syncPendingFlush.reloadAfter) || reloadAfter),
+        includeReport: Boolean((app.syncPendingFlush && app.syncPendingFlush.includeReport) || includeReport)
+      };
+      return null;
+    }
     app.syncInFlight = true;
     setSyncButtonState('syncing', 'Đang đồng bộ 2 chiều với GitHub...');
     try {
-      const res = await window.BackendAdapter.syncGitHub({ pushWords });
+      const res = await window.BackendAdapter.syncGitHub({ pushWords, includeReport });
       if (res && res.ok) {
         app.lastSyncError = '';
+        if (includeReport) app.hasUnsyncedReport = false;
         const timeStr = res.lastSyncAt
           ? new Date(res.lastSyncAt).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' })
           : '';
@@ -742,11 +779,67 @@
       return null;
     } finally {
       app.syncInFlight = false;
+      if (app.syncPendingFlush) {
+        const nextOpts = app.syncPendingFlush;
+        app.syncPendingFlush = null;
+        runGitHubSync(nextOpts);
+      }
     }
   }
 
   async function fetchState() {
-    return window.BackendAdapter.getState();
+    return window.BackendAdapter.getState(app.selectedDeck);
+  }
+
+  function rebuildHomophoneIndex(words) {
+    const map = new Map();
+    for (const w of words) {
+      if (!w.pinyin) continue;
+      const key = normalizeStrict(w.pinyin);
+      if (!key) continue;
+      if (!map.has(key)) map.set(key, []);
+      map.get(key).push(w);
+    }
+    app.homophoneMap = map;
+  }
+
+  function getDeckDisplayName(deckId) {
+    if (!deckId || deckId === '__ALL__') {
+      return app.decks.length > 1 ? `Tất cả (${app.decks.length} bộ)` : (app.decks[0] ? app.decks[0].label : 'HSK 1 3.0');
+    }
+    const found = app.decks.find((d) => d.id === deckId);
+    return found ? found.label : window.BackendAdapter.deckLabel(deckId);
+  }
+
+  function renderDeckSelector() {
+    const sel = document.getElementById('deckFilterSelect');
+    const titleEl = document.getElementById('brandTitle');
+    if (!sel) return;
+    const decks = app.decks || [];
+    const totalWords = decks.reduce((acc, d) => acc + (d.wordCount || 0), 0);
+
+    // Ensure selectedDeck is still valid
+    if (app.selectedDeck !== '__ALL__' && !decks.some((d) => d.id === app.selectedDeck)) {
+      app.selectedDeck = '__ALL__';
+      localStorage.setItem('hsk_selected_deck', app.selectedDeck);
+    }
+
+    const opts = [];
+    if (decks.length > 1) {
+      opts.push(`<option value="__ALL__">📚 Tất cả (${decks.length} bộ · ${totalWords} từ)</option>`);
+    }
+    for (const d of decks) {
+      opts.push(`<option value="${esc(d.id)}">📚 ${esc(d.label)} (${d.wordCount})</option>`);
+    }
+    if (!opts.length) {
+      opts.push('<option value="__ALL__">📚 HSK 1 3.0</option>');
+    }
+    sel.innerHTML = opts.join('');
+    sel.value = decks.length === 1 ? decks[0].id : app.selectedDeck;
+
+    if (titleEl) {
+      titleEl.textContent = decks.length === 1 ? decks[0].label : (app.selectedDeck === '__ALL__' ? 'HSK 3.0' : getDeckDisplayName(app.selectedDeck));
+    }
   }
 
   async function syncMissingPinyins(words) {
@@ -781,7 +874,7 @@
     { isRetry = false, practiceOnly = false, override = false, charStats = null } = {}
   ) {
     try {
-      const payload = { hanzi, skill, rating, isRetry, practiceOnly, override };
+      const payload = { hanzi, skill, rating, isRetry, practiceOnly, override, deck: app.selectedDeck };
       if (charStats) payload.charStats = charStats;
       const data = await window.BackendAdapter.submitReview(payload);
       if (!data) return null;
@@ -815,10 +908,16 @@
   async function loadFromServer(practiceAll = false, showToast = false, opts = {}) {
     try {
       const data = await fetchState();
+      app.decks = Array.isArray(data.decks) ? data.decks : [];
+      if (data.activeDeck) {
+        app.selectedDeck = data.activeDeck;
+      }
+      renderDeckSelector();
       app.words = data.words || [];
       app.radicals = data.radicals || [];
       app.upcoming3Days = data.upcoming3Days || [];
       await syncMissingPinyins(app.words);
+      rebuildHomophoneIndex(app.words);
 
       app.practiceAllMode = practiceAll;
       const plan = buildSessionQueue(app.words, practiceAll);
@@ -846,7 +945,7 @@
       renderCard();
 
       if (showToast) {
-        toast(`Đã đồng bộ ${app.words.length} từ từ HSK 1 3.0.md`);
+        toast(`Đã đồng bộ ${app.words.length} từ (${getDeckDisplayName(app.selectedDeck)})`);
       } else if (plan.backlogThrottled) {
         toast('Đang có nhiều thẻ đến hạn — tạm giảm từ mới để ưu tiên ôn tập.');
       }
@@ -981,12 +1080,16 @@
       entry.skill === 'write'
         ? '<span class="pill skill-write">Viết</span>'
         : '<span class="pill skill-read">Đọc</span>';
+    const deckTag =
+      app.decks.length > 1 && app.selectedDeck === '__ALL__' && entry.word.deck
+        ? `<span class="pill">${esc(window.BackendAdapter.deckLabel(entry.word.deck))}</span>`
+        : '';
     const retryTag = entry.isRetry ? '<span class="pill due">Ôn lại trong phiên</span>' : '';
     const practiceTag = entry.practiceOnly ? '<span class="pill">Luyện tự do</span>' : '';
     const leechTag = entry.word.isLeech
-      ? '<span class="pill leech" title="Từ hay quên — nên ghi chú bộ thủ hoặc đặt câu ví dụ">⚠ Hay quên</span>'
+      ? '<span class="pill leech" title="Từ hay quên — nên ghi chú bộ thủ hoặc đặt câu">⚠ Hay quên</span>'
       : '';
-    return `<div class="badge-group">${skillTag}${statusBadge(sk.status)}${retryTag}${practiceTag}${leechTag}</div>`;
+    return `<div class="badge-group">${skillTag}${deckTag}${statusBadge(sk.status)}${retryTag}${practiceTag}${leechTag}</div>`;
   }
 
   function buildRatingAdjustBar(activeRating, practiceOnly) {
@@ -1203,6 +1306,9 @@
       pill.textContent = 'Hoàn thành';
       counter.textContent = `${app.queue.length} / ${app.queue.length}`;
       bar.style.width = '100%';
+      if (app.doneInSession > 0) {
+        flushBackgroundSync({ includeReport: true });
+      }
       renderDoneState();
       return;
     }
@@ -1256,9 +1362,9 @@
     if (!word || !word.pinyin) return [];
     const targetExact = normalizeStrict(word.pinyin);
     if (!targetExact) return [];
-    return app.words.filter(
-      (w) => w.hanzi !== word.hanzi && w.pinyin && normalizeStrict(w.pinyin) === targetExact
-    );
+    const bucket = app.homophoneMap.get(targetExact);
+    if (!bucket || bucket.length <= 1) return [];
+    return bucket.filter((w) => w.hanzi !== word.hanzi);
   }
 
   async function ensureWordMeaning(word) {
@@ -2160,6 +2266,10 @@
     const learning = app.words.filter((w) => w.status === 'learning').length;
     const due = countEligibleDueSkills(app.words);
     const leeches = app.words.filter((w) => w.isLeech).length;
+    const titleEl = document.getElementById('statsModalTitle');
+    if (titleEl) {
+      titleEl.textContent = `Thống kê FSRS v2 — ${getDeckDisplayName(app.selectedDeck)}`;
+    }
 
     document.getElementById('statsSummary').innerHTML = `
       <div class="summary-box"><strong>${total}</strong><span class="muted sm-text">Tổng từ (.md)</span></div>
@@ -2172,16 +2282,52 @@
       forecastBox.innerHTML = buildUpcomingForecastHtml(app.upcoming3Days);
     }
 
+    const q = (app.statsQuery || '').trim().toLowerCase();
+    const filtered = q
+      ? app.words.filter((w) => {
+          const hz = (w.hanzi || '').toLowerCase();
+          const py = (w.pinyin || '').toLowerCase();
+          const pyPlain = stripTones(w.pinyin || '');
+          const mn = (w.meaning || '').toLowerCase();
+          const dk = (w.deck || '').toLowerCase();
+          return hz.includes(q) || py.includes(q) || pyPlain.includes(q) || mn.includes(q) || dk.includes(q);
+        })
+      : app.words;
+
+    const totalPages = Math.max(1, Math.ceil(filtered.length / STATS_PAGE_SIZE));
+    app.statsPage = Math.max(1, Math.min(app.statsPage, totalPages));
+    const startIdx = (app.statsPage - 1) * STATS_PAGE_SIZE;
+    const pageRows = filtered.slice(startIdx, startIdx + STATS_PAGE_SIZE);
+
+    const pager = document.getElementById('statsPagination');
+    const pageInfo = document.getElementById('statsPageInfo');
+    const prevBtn = document.getElementById('statsPrevPageBtn');
+    const nextBtn = document.getElementById('statsNextPageBtn');
+    if (pager && pageInfo && prevBtn && nextBtn) {
+      pager.classList.toggle('hidden', filtered.length <= STATS_PAGE_SIZE);
+      pageInfo.textContent = `Trang ${app.statsPage}/${totalPages} (${filtered.length} từ)`;
+      prevBtn.disabled = app.statsPage <= 1;
+      nextBtn.disabled = app.statsPage >= totalPages;
+    }
+
+    const showDeckChip = app.decks.length > 1 && app.selectedDeck === '__ALL__';
     const tbody = document.getElementById('statsTableBody');
-    tbody.innerHTML = app.words
+    if (!pageRows.length) {
+      tbody.innerHTML = '<tr><td colspan="6" class="muted" style="text-align:center;padding:20px">Không tìm thấy từ phù hợp.</td></tr>';
+      return;
+    }
+    tbody.innerHTML = pageRows
       .map((w) => {
         const pct = w.attempts ? `${Math.round((w.correct / w.attempts) * 100)}%` : '—';
         const leechIcon = w.isLeech
           ? ' <span class="leech-mark" title="Từ hay quên (Leech) — nên học tách bộ thủ / đặt câu">⚠</span>'
           : '';
+        const deckChip = showDeckChip && w.deck
+          ? `<span class="deck-chip">${esc(window.BackendAdapter.deckLabel(w.deck))}</span>`
+          : '';
         return `
           <tr class="${w.isLeech ? 'row-leech' : ''}">
-            <td class="td-hanzi">${esc(w.hanzi)}${leechIcon}</td>
+            <td class="td-hanzi">${esc(w.hanzi)}${leechIcon}${deckChip}</td>
             <td>
               <div>${renderColoredPinyin(w.pinyin || '—')}</div>
               ${w.meaning ? `<div class="muted sm-text">${esc(w.meaning)}</div>` : ''}
@@ -2200,7 +2346,7 @@
         const hz = btn.dataset.resetHz;
         await window.BackendAdapter.resetWord(hz, 'all');
         toast(`Đã reset tiến độ Đọc & Viết cho "${hz}".`);
-        scheduleBackgroundSync(false);
+        scheduleBackgroundSync(false, { delayMs: 1200, includeReport: true });
         await loadFromServer(app.practiceAllMode);
         renderStatsModal();
       });
@@ -2282,8 +2428,33 @@
     wordsPane.classList.toggle('hidden', !isWords);
 
     if (isWords) {
+      const decks = await window.BackendAdapter.getDecks();
+      app.decks = decks;
+      const deckSel = document.getElementById('editorDeckSelect');
+      const delBtn = document.getElementById('deleteDeckBtn');
+      const fnameEl = document.getElementById('editorDeckFilename');
+      const saveBtn = document.getElementById('saveWordsMdBtn');
+
+      if (!decks.some((d) => d.id === app.editorDeck)) {
+        app.editorDeck =
+          app.selectedDeck && app.selectedDeck !== '__ALL__' && decks.some((d) => d.id === app.selectedDeck)
+            ? app.selectedDeck
+            : (decks[0] ? decks[0].id : window.BackendAdapter.DEFAULT_DECK);
+      }
+      localStorage.setItem('hsk_editor_deck', app.editorDeck);
+
+      if (deckSel) {
+        deckSel.innerHTML = decks
+          .map((d) => `<option value="${esc(d.id)}">${esc(d.label)} (${d.wordCount} từ)</option>`)
+          .join('');
+        deckSel.value = app.editorDeck;
+      }
+      if (delBtn) delBtn.classList.toggle('hidden', decks.length <= 1);
+      if (fnameEl) fnameEl.textContent = app.editorDeck;
+      if (saveBtn) saveBtn.textContent = `Lưu ${app.editorDeck}`;
+
       const editor = document.getElementById('wordsMdEditor');
-      editor.value = await window.BackendAdapter.getWordsMarkdown();
+      editor.value = await window.BackendAdapter.getWordsMarkdown(app.editorDeck);
       return;
     }
 
@@ -2335,6 +2506,42 @@
       (detectedMode === 'pwa' || (location.protocol === 'https:' && location.hostname !== '127.0.0.1' && location.hostname !== 'localhost'))
     ) {
       navigator.serviceWorker.register('./sw.js').catch(() => {});
+    }
+
+    const deckFilterSelect = document.getElementById('deckFilterSelect');
+    if (deckFilterSelect) {
+      deckFilterSelect.addEventListener('change', () => {
+        app.selectedDeck = deckFilterSelect.value || '__ALL__';
+        localStorage.setItem('hsk_selected_deck', app.selectedDeck);
+        app.statsPage = 1;
+        toast(`Đã chuyển bộ từ sang: ${getDeckDisplayName(app.selectedDeck)}`);
+        loadFromServer(false);
+      });
+    }
+
+    const statsSearchInput = document.getElementById('statsSearchInput');
+    if (statsSearchInput) {
+      statsSearchInput.addEventListener('input', () => {
+        app.statsQuery = statsSearchInput.value;
+        app.statsPage = 1;
+        renderStatsModal();
+      });
+    }
+    const statsPrevBtn = document.getElementById('statsPrevPageBtn');
+    const statsNextBtn = document.getElementById('statsNextPageBtn');
+    if (statsPrevBtn) {
+      statsPrevBtn.addEventListener('click', () => {
+        if (app.statsPage > 1) {
+          app.statsPage--;
+          renderStatsModal();
+        }
+      });
+    }
+    if (statsNextBtn) {
+      statsNextBtn.addEventListener('click', () => {
+        app.statsPage++;
+        renderStatsModal();
+      });
     }
 
     const presetSelect = document.getElementById('sessionPresetSelect');
@@ -2449,35 +2656,125 @@
       renderSyncModal();
     });
 
+    const editorDeckSelect = document.getElementById('editorDeckSelect');
+    if (editorDeckSelect) {
+      editorDeckSelect.addEventListener('change', async () => {
+        app.editorDeck = editorDeckSelect.value;
+        localStorage.setItem('hsk_editor_deck', app.editorDeck);
+        await renderSyncModal();
+      });
+    }
+
+    const toggleNewDeckBtn = document.getElementById('toggleNewDeckBtn');
+    const newDeckBar = document.getElementById('newDeckBar');
+    const newDeckNameInput = document.getElementById('newDeckNameInput');
+    const createDeckConfirmBtn = document.getElementById('createDeckConfirmBtn');
+    if (toggleNewDeckBtn && newDeckBar) {
+      toggleNewDeckBtn.addEventListener('click', () => {
+        newDeckBar.classList.toggle('hidden');
+        if (!newDeckBar.classList.contains('hidden') && newDeckNameInput) {
+          newDeckNameInput.value = '';
+          newDeckNameInput.focus();
+        }
+      });
+    }
+
+    async function handleCreateDeck() {
+      const rawName = (newDeckNameInput ? newDeckNameInput.value : '').trim();
+      if (!rawName) {
+        toast('Hãy nhập tên bộ từ (VD: HSK 2 3.0)');
+        return;
+      }
+      try {
+        const res = await window.BackendAdapter.createDeck(rawName, '');
+        app.editorDeck = res.deck;
+        localStorage.setItem('hsk_editor_deck', app.editorDeck);
+        if (newDeckBar) newDeckBar.classList.add('hidden');
+        toast(`Đã tạo bộ từ mới: ${res.deck}`);
+        await loadFromServer(false, false, { skipAutoSync: true });
+        await renderSyncModal();
+        const editor = document.getElementById('wordsMdEditor');
+        if (editor) editor.focus();
+      } catch (err) {
+        toast(`Lỗi tạo bộ từ: ${err.message}`);
+      }
+    }
+    if (createDeckConfirmBtn) createDeckConfirmBtn.addEventListener('click', handleCreateDeck);
+    if (newDeckNameInput) {
+      newDeckNameInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          handleCreateDeck();
+        }
+      });
+    }
+
+    const deleteDeckBtn = document.getElementById('deleteDeckBtn');
+    if (deleteDeckBtn) {
+      deleteDeckBtn.addEventListener('click', async () => {
+        const target = app.editorDeck;
+        if (!target) return;
+        if (!window.confirm(`Xóa bộ từ "${target}"? (Tiến độ FSRS của các từ vẫn được giữ trong progress.json)`)) {
+          return;
+        }
+        try {
+          await window.BackendAdapter.deleteDeck(target);
+          if (app.selectedDeck === target) {
+            app.selectedDeck = '__ALL__';
+            localStorage.setItem('hsk_selected_deck', '__ALL__');
+          }
+          app.editorDeck = '';
+          toast(`Đã xóa bộ từ ${target}.`);
+          await loadFromServer(false, false, { skipAutoSync: true });
+          await renderSyncModal();
+          if (app.ghConfigured && app.ghAutoSync) {
+            await runGitHubSync({ silent: false, pushWords: true, reloadAfter: false, includeReport: true });
+          }
+        } catch (err) {
+          toast(`Lỗi xóa bộ từ: ${err.message}`);
+        }
+      });
+    }
+
     document.getElementById('saveWordsMdBtn').addEventListener('click', async () => {
       const content = document.getElementById('wordsMdEditor').value;
-      await window.BackendAdapter.saveWordsMarkdown(content);
-      toast('Đã lưu danh sách từ HSK 1 3.0.md.');
-      await loadFromServer(false, false, { skipAutoSync: true });
-      if (app.ghConfigured && app.ghAutoSync) {
-        await runGitHubSync({ silent: false, pushWords: true, reloadAfter: false });
+      const targetDeck = app.editorDeck || window.BackendAdapter.DEFAULT_DECK;
+      try {
+        await window.BackendAdapter.saveWordsMarkdown(content, targetDeck);
+        toast(`Đã lưu bộ từ ${targetDeck}.`);
+        await loadFromServer(false, false, { skipAutoSync: true });
+        if (app.ghConfigured && app.ghAutoSync) {
+          await runGitHubSync({ silent: false, pushWords: true, reloadAfter: false, includeReport: true });
+        }
+        syncModal.classList.add('hidden');
+      } catch (err) {
+        toast(`Lỗi lưu bộ từ: ${err.message}`);
       }
-      syncModal.classList.add('hidden');
     });
 
     document.getElementById('exportJsonBtn').addEventListener('click', async () => {
-      let jsonText = '';
-      if (window.BackendAdapter.getMode() === 'pwa') {
-        jsonText = window.BackendAdapter.exportLocalProgressText();
-      } else {
-        const res = await fetch('./progress.json', { cache: 'no-store' });
-        jsonText = await res.text();
+      try {
+        let jsonText = '';
+        if (window.BackendAdapter.getMode() === 'pwa') {
+          jsonText = window.BackendAdapter.exportLocalProgressText();
+        } else {
+          const res = await fetch('/api/export-progress', { cache: 'no-store' });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          jsonText = await res.text();
+        }
+        const blob = new Blob([jsonText], { type: 'application/json;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `progress-${new Date().toISOString().slice(0, 10)}.json`;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        toast('Đã xuất file progress.json');
+      } catch (err) {
+        toast(`Lỗi xuất JSON: ${err.message}`);
       }
-      const blob = new Blob([jsonText], { type: 'application/json;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `progress-${new Date().toISOString().slice(0, 10)}.json`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-      toast('Đã xuất file progress.json');
     });
 
     const importFileInput = document.getElementById('importJsonFile');
@@ -2499,7 +2796,7 @@
         }
         toast('Đã nhập và gộp tiến độ FSRS thành công!');
         await loadFromServer(false, false, { skipAutoSync: true });
-        scheduleBackgroundSync(false);
+        scheduleBackgroundSync(false, { delayMs: 1200, includeReport: true });
       } catch (err) {
         toast(`Lỗi nhập JSON: ${err.message}`);
       } finally {
@@ -2507,10 +2804,15 @@
       }
     });
 
-    // Auto-push offline reviews when iPhone regains network
+    // Auto-push offline reviews when iPhone regains network or app goes to background
     window.addEventListener('online', () => {
       if (app.ghConfigured && app.ghAutoSync) {
-        runGitHubSync({ silent: true, pushWords: false, reloadAfter: false });
+        runGitHubSync({ silent: true, pushWords: false, reloadAfter: false, includeReport: true });
+      }
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') {
+        flushBackgroundSync({ includeReport: true });
       }
     });
 
@@ -2568,7 +2870,7 @@
       app.ghAutoSync = ghCfg.autoSync !== false;
       if (app.ghConfigured) {
         if (app.ghAutoSync && navigator.onLine !== false) {
-          await runGitHubSync({ silent: true, pushWords: false, reloadAfter: false });
+          await runGitHubSync({ silent: true, pushWords: false, reloadAfter: false, includeReport: false });
         } else if (ghCfg.dirty) {
           setSyncButtonState('pending', 'Có dữ liệu chờ đồng bộ');
         }

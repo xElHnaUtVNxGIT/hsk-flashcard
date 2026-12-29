@@ -5,7 +5,7 @@
    - Never intercepts /api/* or GitHub API requests.
    ========================================================================== */
 
-const CACHE_NAME = 'hsk-pwa-v5';
+const CACHE_NAME = 'hsk-pwa-v7';
 const SHELL_ASSETS = [
   './',
   './index.html',

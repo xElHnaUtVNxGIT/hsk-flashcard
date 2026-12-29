@@ -10,13 +10,28 @@
   'use strict';
 
   const LS_WORDS_MD = 'hsk_pwa_words_md_v2';
+  const LS_DECKS_MAP = 'hsk_pwa_decks_v1';
   const LS_PROGRESS = 'hsk_pwa_progress_v2';
   const LS_GH_CONFIG = 'hsk_pwa_gh_config_v1';
   const LS_SYNC_META = 'hsk_pwa_sync_meta_v1';
 
   const WORDS_FILENAME = 'HSK 1 3.0.md';
+  const DEFAULT_DECK = WORDS_FILENAME;
   const PROGRESS_JSON_NAME = 'progress.json';
   const PROGRESS_MD_NAME = 'progress.md';
+  const EXCLUDED_MD_FILES = new Set([
+    'progress.md',
+    'audit_summary.md',
+    'deploy_iphone.md',
+    'readme.md',
+    'changelog.md',
+    'license.md'
+  ]);
+  const WINDOWS_RESERVED_STEMS = new Set([
+    'con', 'prn', 'aux', 'nul',
+    'com1', 'com2', 'com3', 'com4', 'com5', 'com6', 'com7', 'com8', 'com9',
+    'lpt1', 'lpt2', 'lpt3', 'lpt4', 'lpt5', 'lpt6', 'lpt7', 'lpt8', 'lpt9'
+  ]);
 
   // ---- Exact FSRS-4.5 Constants (1:1 match with server.py) ----
   const FSRS_W = [
@@ -42,7 +57,43 @@
   let radicalDb = { radicals: {}, chars: {} };
   let dictVi = {};
   let assetsLoaded = false;
+  const charRadicalsCache = new Map();
   const lastSnapshots = new Map();
+
+  // ---- Multi-Deck Helpers (1:1 parity with server.py) ----
+  function sanitizeDeckFilename(name) {
+    let raw = String(name || '').trim();
+    if (!raw) return null;
+    if (raw.includes('/') || raw.includes('\\') || raw.includes('..')) return null;
+    if (!raw.toLowerCase().endsWith('.md')) raw = `${raw}.md`;
+    if (raw.length > 80 || raw.startsWith('.') || raw.endsWith('.') || raw.startsWith(' ')) return null;
+    if (/[<>:"/\\|?*\x00-\x1f]/.test(raw)) return null;
+    const stem = raw.slice(0, -3).trim();
+    if (!stem || WINDOWS_RESERVED_STEMS.has(stem.toLowerCase())) return null;
+    if (EXCLUDED_MD_FILES.has(raw.toLowerCase())) return null;
+    return raw;
+  }
+
+  function deckLabel(filename) {
+    const s = String(filename || '');
+    return s.toLowerCase().endsWith('.md') ? s.slice(0, -3) : s;
+  }
+
+  function compareNaturalDeck(a, b) {
+    const ta = String(a).split(/(\d+)/);
+    const tb = String(b).split(/(\d+)/);
+    const n = Math.max(ta.length, tb.length);
+    for (let i = 0; i < n; i++) {
+      const xa = ta[i] ?? '';
+      const xb = tb[i] ?? '';
+      if (xa === xb) continue;
+      const na = /^\d+$/.test(xa) ? parseInt(xa, 10) : null;
+      const nb = /^\d+$/.test(xb) ? parseInt(xb, 10) : null;
+      if (na !== null && nb !== null) return na - nb;
+      return xa.toLowerCase().localeCompare(xb.toLowerCase());
+    }
+    return 0;
+  }
 
   // ---- Date & Formatting Helpers (04:00 study-day rollover) ----
   function clamp(val, lo, hi) {
@@ -227,12 +278,16 @@
     }
   }
 
-  // ---- Multi-Radical Extraction (1:1 match with server.py) ----
+  // ---- Multi-Radical Extraction (1:1 match with server.py, memoized) ----
   function extractCharRadicals(ch) {
+    if (charRadicalsCache.has(ch)) return charRadicalsCache.get(ch);
     const rads = radicalDb.radicals || {};
     const charsDb = radicalDb.chars || {};
     const entry = charsDb[ch];
-    if (!entry) return [];
+    if (!entry) {
+      charRadicalsCache.set(ch, []);
+      return [];
+    }
 
     const primary = entry[0];
     const found = [];
@@ -282,6 +337,7 @@
     }
 
     walk(ch, 0, new Set());
+    charRadicalsCache.set(ch, found);
     return found;
   }
 
@@ -476,6 +532,7 @@
       intervalDays: 0,
       nextReviewAt: formatLocalIso(),
       lastReviewedAt: null,
+      resetAt: null,
       lastRating: null,
       lastLapseDay: null,
       pendingRetry: false
@@ -548,7 +605,8 @@
 
   function saveLocalProgress(data, markDirty = true) {
     data.version = 2;
-    data.sourceFile = WORDS_FILENAME;
+    const deckNames = listLocalDecks();
+    data.sourceFile = deckNames.length > 1 ? deckNames.join(', ') : (deckNames[0] || DEFAULT_DECK);
     data.updatedAt = formatLocalIso();
     localStorage.setItem(LS_PROGRESS, JSON.stringify(data));
     if (markDirty) {
@@ -558,24 +616,119 @@
     }
   }
 
-  function loadLocalWordsMd() {
-    return localStorage.getItem(LS_WORDS_MD) || '';
+  function loadLocalDecksMap() {
+    let map = null;
+    try {
+      const raw = localStorage.getItem(LS_DECKS_MAP);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          map = {};
+          for (const [k, v] of Object.entries(parsed)) {
+            const clean = sanitizeDeckFilename(k);
+            if (clean) map[clean] = String(v ?? '');
+          }
+        }
+      }
+    } catch (_) {}
+
+    // Migrate legacy single-file LS_WORDS_MD seamlessly
+    if (!map) {
+      map = {};
+      const legacy = localStorage.getItem(LS_WORDS_MD) || '';
+      if (legacy.trim()) {
+        map[DEFAULT_DECK] = legacy;
+        localStorage.setItem(LS_DECKS_MAP, JSON.stringify(map));
+      }
+    }
+    return map;
   }
 
-  function saveLocalWordsMd(text, markDirty = true) {
-    localStorage.setItem(LS_WORDS_MD, String(text || ''));
+  function saveLocalDecksMap(map) {
+    localStorage.setItem(LS_DECKS_MAP, JSON.stringify(map || {}));
+    if (map && DEFAULT_DECK in map) {
+      localStorage.setItem(LS_WORDS_MD, String(map[DEFAULT_DECK] || ''));
+    }
+  }
+
+  function listLocalDecks() {
+    const map = loadLocalDecksMap();
+    const names = Object.keys(map).sort(compareNaturalDeck);
+    return names.length ? names : [DEFAULT_DECK];
+  }
+
+  function loadLocalWordsMd(deck = DEFAULT_DECK) {
+    const clean = sanitizeDeckFilename(deck) || DEFAULT_DECK;
+    const map = loadLocalDecksMap();
+    if (clean in map) return map[clean];
+    if (clean === DEFAULT_DECK) return localStorage.getItem(LS_WORDS_MD) || '';
+    return '';
+  }
+
+  function saveLocalWordsMd(text, markDirty = true, deck = DEFAULT_DECK) {
+    const clean = sanitizeDeckFilename(deck) || DEFAULT_DECK;
+    const map = loadLocalDecksMap();
+    map[clean] = String(text || '');
+    saveLocalDecksMap(map);
     if (markDirty) {
       const meta = loadSyncMeta();
       meta.wordsDirty = true;
+      const dirtyDecks = new Set(Array.isArray(meta.dirtyDecks) ? meta.dirtyDecks : []);
+      dirtyDecks.add(clean);
+      meta.dirtyDecks = Array.from(dirtyDecks);
+      if (Array.isArray(meta.deletedDecks)) {
+        meta.deletedDecks = meta.deletedDecks.filter((d) => d !== clean);
+      }
       saveSyncMeta(meta);
     }
   }
 
+  function parseAllLocalDecks() {
+    const map = loadLocalDecksMap();
+    const deckNames = Object.keys(map).sort(compareNaturalDeck);
+    if (!deckNames.length) deckNames.push(DEFAULT_DECK);
+
+    const allWords = [];
+    const byHanzi = new Map();
+    const deckSummaries = [];
+
+    for (const dname of deckNames) {
+      const text = map[dname] || '';
+      const deckWords = parseWordsMarkdown(text);
+      deckSummaries.push({
+        id: dname,
+        label: deckLabel(dname),
+        wordCount: deckWords.length
+      });
+      for (const item of deckWords) {
+        const hz = item.hanzi;
+        if (!byHanzi.has(hz)) {
+          const entry = { ...item, deck: dname, decks: [dname] };
+          byHanzi.set(hz, entry);
+          allWords.push(entry);
+        } else {
+          const existing = byHanzi.get(hz);
+          if (!existing.decks.includes(dname)) existing.decks.push(dname);
+          if (!existing.manualPinyin && item.manualPinyin) existing.manualPinyin = item.manualPinyin;
+          if (!existing.meaning && item.meaning) existing.meaning = item.meaning;
+        }
+      }
+    }
+    return { allWords, deckSummaries };
+  }
+
   function loadSyncMeta() {
     try {
-      return JSON.parse(localStorage.getItem(LS_SYNC_META) || '{}') || {};
+      const meta = JSON.parse(localStorage.getItem(LS_SYNC_META) || '{}') || {};
+      if (!meta.lastDeckHashes || typeof meta.lastDeckHashes !== 'object') {
+        meta.lastDeckHashes = {};
+      }
+      if (meta.lastWordsHash && !meta.lastDeckHashes[DEFAULT_DECK]) {
+        meta.lastDeckHashes[DEFAULT_DECK] = meta.lastWordsHash;
+      }
+      return meta;
     } catch (_) {
-      return {};
+      return { lastDeckHashes: {} };
     }
   }
 
@@ -598,8 +751,16 @@
   }
 
   function saveGitHubConfigLocal(cfg) {
+    const repo = String(cfg.repo || '')
+      .trim()
+      .replace(/^https?:\/\/github\.com\//i, '')
+      .replace(/\.git$/i, '')
+      .replace(/^\/+|\/+$/g, '');
+    if (repo && !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
+      throw new Error('Định dạng repo không hợp lệ (cần dạng owner/repo)');
+    }
     const clean = {
-      repo: String(cfg.repo || '').trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/i, '').replace(/^\/+|\/+$/g, ''),
+      repo,
       branch: String(cfg.branch || 'main').trim() || 'main',
       token: String(cfg.token || '').trim(),
       autoSync: cfg.autoSync !== false
@@ -608,12 +769,71 @@
     return clean;
   }
 
-  // ---- Conflict-Free Per-Skill Progress Merge ----
+  // ---- Conflict-Free Per-Skill Progress Merge & 3-Way Words Merge ----
+  function textHash(text) {
+    const s = String(text || '').trim();
+    let h1 = 0x811c9dc5;
+    let h2 = 0x01000193;
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      h1 ^= c;
+      h1 = Math.imul(h1, 0x01000193);
+      h2 ^= c;
+      h2 = Math.imul(h2, 0x85ebca6b);
+    }
+    return ((h1 >>> 0).toString(16).padStart(8, '0') + (h2 >>> 0).toString(16).padStart(8, '0'));
+  }
+
+  function extractMdLineKey(line) {
+    let s = String(line || '').trim();
+    if (!s || /^#{1,6}\s/.test(s) || /^[-*_]{3,}$/.test(s) || s.startsWith('>') || s.startsWith('<!--')) {
+      return '';
+    }
+    s = s.replace(/^(?:[-*+]\s+(?:\[[ xX]\]\s+)?|\d+[.)]\s+)/, '').trim();
+    s = s.replace(/\*\*/g, '').trim();
+    if (!s) return '';
+    return s.split(/[:：|]/)[0].trim();
+  }
+
+  function mergeWordsMarkdown(localText, remoteText) {
+    const localLines = String(localText || '').replace(/^\uFEFF/, '').split(/\r?\n/).map((l) => l.replace(/\s+$/, ''));
+    const remoteLines = String(remoteText || '').replace(/^\uFEFF/, '').split(/\r?\n/).map((l) => l.replace(/\s+$/, ''));
+    const outLines = localLines.slice();
+    const keyToIdx = new Map();
+    for (let i = 0; i < outLines.length; i++) {
+      const k = extractMdLineKey(outLines[i]);
+      if (k && !keyToIdx.has(k)) keyToIdx.set(k, i);
+    }
+    for (const rln of remoteLines) {
+      const rs = rln.trim();
+      if (!rs) continue;
+      const rk = extractMdLineKey(rs);
+      if (!rk) continue;
+      if (!keyToIdx.has(rk)) {
+        keyToIdx.set(rk, outLines.length);
+        outLines.push(rs);
+      } else {
+        const li = keyToIdx.get(rk);
+        if (!/[:：|]/.test(outLines[li]) && /[:：|]/.test(rs)) {
+          outLines[li] = rs;
+        }
+      }
+    }
+    const cleaned = outLines.join('\n').trim();
+    return cleaned ? `${cleaned}\n` : '';
+  }
+
+  function skillMutationTs(sk) {
+    const tRev = sk.lastReviewedAt ? Date.parse(sk.lastReviewedAt) : 0;
+    const tRst = sk.resetAt ? Date.parse(sk.resetAt) : 0;
+    return Math.max(Number.isNaN(tRev) ? 0 : tRev, Number.isNaN(tRst) ? 0 : tRst);
+  }
+
   function pickNewerSkill(skA, skB) {
     const a = normalizeSkill(skA);
     const b = normalizeSkill(skB);
-    const tA = a.lastReviewedAt ? Date.parse(a.lastReviewedAt) : 0;
-    const tB = b.lastReviewedAt ? Date.parse(b.lastReviewedAt) : 0;
+    const tA = skillMutationTs(a);
+    const tB = skillMutationTs(b);
     if (tA !== tB) return tA > tB ? a : b;
     if ((a.attempts || 0) !== (b.attempts || 0)) return (a.attempts || 0) > (b.attempts || 0) ? a : b;
     return a.status !== 'new' ? a : b;
@@ -894,6 +1114,7 @@
 
     sk.attempts = (Number(sk.attempts) || 0) + 1;
     sk.lastReviewedAt = formatLocalIso(currentDt);
+    sk.resetAt = null;
     sk.lastRating = rating;
 
     if (rating === 1) {
@@ -1048,14 +1269,22 @@
     }
   }
 
-  async function pwaGetState() {
+  async function pwaGetState(selectedDeck = '__ALL__') {
     await bootstrapPwaData();
-    const activeWords = parseWordsMarkdown(loadLocalWordsMd());
+    const { allWords, deckSummaries } = parseAllLocalDecks();
+    const cleanDeck = selectedDeck && selectedDeck !== '__ALL__' ? sanitizeDeckFilename(selectedDeck) : null;
+    let activeWords = allWords;
+    let activeDeckId = '__ALL__';
+    if (cleanDeck && deckSummaries.some((d) => d.id === cleanDeck)) {
+      activeWords = allWords.filter((w) => (w.decks || []).includes(cleanDeck));
+      activeDeckId = cleanDeck;
+    }
+
     const data = loadLocalProgress();
     const currentDt = new Date();
     let changed = false;
 
-    const merged = activeWords.map((w, idx) => {
+    for (const w of allWords) {
       const hz = w.hanzi;
       let rec = data.records[hz];
       if (!rec) {
@@ -1077,7 +1306,11 @@
           changed = true;
         }
       }
+    }
 
+    const merged = activeWords.map((w, idx) => {
+      const hz = w.hanzi;
+      const rec = data.records[hz] || defaultRecord(hz, w.manualPinyin, w.meaning || dictVi[hz] || '');
       const rSk = enrichSkill(rec.skills.read, currentDt);
       const wSk = enrichSkill(rec.skills.write, currentDt);
       const wordStatus = computeWordStatus(rec);
@@ -1087,6 +1320,8 @@
       return {
         hanzi: hz,
         fileOrder: idx + 1,
+        deck: w.deck || DEFAULT_DECK,
+        decks: w.decks || [DEFAULT_DECK],
         pinyin: w.manualPinyin || rec.pinyin || '',
         hasManualPinyin: Boolean(w.manualPinyin),
         meaning: w.meaning || rec.meaning || '',
@@ -1106,7 +1341,9 @@
     return {
       version: 2,
       mode: 'pwa',
-      sourceFile: WORDS_FILENAME,
+      sourceFile: activeDeckId === '__ALL__' ? deckSummaries.map((d) => d.id).join(', ') : activeDeckId,
+      activeDeck: activeDeckId,
+      decks: deckSummaries,
       serverTime: formatLocalIso(currentDt),
       studyDay: formatDateYMD(studyDayDate(currentDt)),
       settings: data.settings,
@@ -1128,8 +1365,11 @@
     const practiceOnly = Boolean(payload.practiceOnly);
     const override = Boolean(payload.override);
     const charStats = Array.isArray(payload.charStats) ? payload.charStats : null;
+    const reqDeck = payload.deck;
 
-    const activeWords = parseWordsMarkdown(loadLocalWordsMd());
+    const { allWords } = parseAllLocalDecks();
+    const cleanDeck = reqDeck && reqDeck !== '__ALL__' ? sanitizeDeckFilename(reqDeck) : null;
+    const scopedWords = cleanDeck ? allWords.filter((w) => (w.decks || []).includes(cleanDeck)) : allWords;
     const data = loadLocalProgress();
     if (!data.records[hanzi]) data.records[hanzi] = defaultRecord(hanzi, '', dictVi[hanzi] || '');
     const rec = data.records[hanzi];
@@ -1148,8 +1388,8 @@
         wordStatus: computeWordStatus(rec),
         skillRecord: enrichSkill(rec.skills[skill], currentDt),
         skills: { read: rSk, write: wSk },
-        radicals: buildRadicalSummary(activeWords, data),
-        upcoming3Days: buildUpcomingForecast(activeWords, data, currentDt, 3)
+        radicals: buildRadicalSummary(scopedWords, data),
+        upcoming3Days: buildUpcomingForecast(scopedWords, data, currentDt, 3)
       };
     }
 
@@ -1188,8 +1428,8 @@
       lapses: totalLapses,
       skillRecord: enrichSkill(rec.skills[skill], currentDt),
       skills: { read: rSk, write: wSk },
-      radicals: buildRadicalSummary(activeWords, data),
-      upcoming3Days: buildUpcomingForecast(activeWords, data, currentDt, 3)
+      radicals: buildRadicalSummary(scopedWords, data),
+      upcoming3Days: buildUpcomingForecast(scopedWords, data, currentDt, 3)
     };
   }
 
@@ -1252,11 +1492,17 @@
   async function pwaResetWord(hanzi, skill = 'all') {
     const data = loadLocalProgress();
     const old = data.records[hanzi] || defaultRecord(hanzi);
+    const resetTs = formatLocalIso();
     if (skill === 'read' || skill === 'write') {
-      old.skills[skill] = defaultSkill();
+      const fresh = defaultSkill();
+      fresh.resetAt = resetTs;
+      old.skills[skill] = fresh;
       data.records[hanzi] = old;
     } else {
-      data.records[hanzi] = defaultRecord(hanzi, old.pinyin, old.meaning);
+      const rec = defaultRecord(hanzi, old.pinyin, old.meaning);
+      rec.skills.read.resetAt = resetTs;
+      rec.skills.write.resetAt = resetTs;
+      data.records[hanzi] = rec;
     }
     saveLocalProgress(data, true);
     return { ok: true, record: data.records[hanzi] };
@@ -1281,6 +1527,23 @@
     return JSON.stringify(sortObj({ records: d.records || {}, radicalStats: d.radicalStats || {} }));
   }
 
+  async function ghFetchBlob(cfg, sha) {
+    // Git Blobs API supports files up to 100 MB (breaks the 1 MB Contents API limit)
+    const url = `https://api.github.com/repos/${cfg.repo}/git/blobs/${encodeURIComponent(sha)}?_t=${Date.now()}`;
+    const res = await fetch(url, {
+      headers: {
+        Authorization: `Bearer ${cfg.token}`,
+        Accept: 'application/vnd.github+json'
+      }
+    });
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      throw new Error(`GitHub Blob ${res.status}: ${errText.slice(0, 140)}`);
+    }
+    const data = await res.json();
+    return data.content ? base64ToUtf8(data.content) : '';
+  }
+
   async function ghFetchFile(cfg, path) {
     const encodedPath = path.split('/').map(encodeURIComponent).join('/');
     // NOTE: Do NOT pass `cache: 'no-store'` here! WebKit/iOS Safari turns it into a
@@ -1299,11 +1562,66 @@
       throw new Error(`GitHub ${res.status}: ${errText.slice(0, 160)}`);
     }
     const data = await res.json();
+    let content = '';
+    if (data.content) {
+      content = base64ToUtf8(data.content);
+    } else if (data.sha && Number(data.size) > 0) {
+      // File > 1 MB: fallback to Git Blobs API
+      content = await ghFetchBlob(cfg, data.sha);
+    }
     return {
       exists: true,
       sha: data.sha,
-      content: base64ToUtf8(data.content || '')
+      content
     };
+  }
+
+  async function ghListRootDecks(cfg) {
+    const url = `https://api.github.com/repos/${cfg.repo}/contents?ref=${encodeURIComponent(cfg.branch)}&_t=${Date.now()}`;
+    try {
+      const res = await fetch(url, {
+        headers: {
+          Authorization: `Bearer ${cfg.token}`,
+          Accept: 'application/vnd.github+json'
+        }
+      });
+      if (!res.ok) return [];
+      const items = await res.json();
+      if (!Array.isArray(items)) return [];
+      const found = [];
+      for (const it of items) {
+        if (!it || it.type !== 'file') continue;
+        const name = String(it.name || '');
+        const clean = sanitizeDeckFilename(name);
+        if (clean && clean === name) found.push(clean);
+      }
+      found.sort(compareNaturalDeck);
+      return found;
+    } catch (_) {
+      return [];
+    }
+  }
+
+  async function ghDeleteFile(cfg, path, message, sha) {
+    const encodedPath = path.split('/').map(encodeURIComponent).join('/');
+    const url = `https://api.github.com/repos/${cfg.repo}/contents/${encodedPath}`;
+    const res = await fetch(url, {
+      method: 'DELETE',
+      headers: {
+        Authorization: `Bearer ${cfg.token}`,
+        Accept: 'application/vnd.github+json',
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ message, sha, branch: cfg.branch })
+    });
+    if (res.status === 404) return {};
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      const err = new Error(`GitHub DELETE ${path} (${res.status}): ${errText.slice(0, 140)}`);
+      err.status = res.status;
+      throw err;
+    }
+    return res.json();
   }
 
   async function ghPutFile(cfg, path, content, message, sha = null) {
@@ -1326,38 +1644,117 @@
     });
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
-      throw new Error(`GitHub PUT ${path} (${res.status}): ${errText.slice(0, 140)}`);
+      const err = new Error(`GitHub PUT ${path} (${res.status}): ${errText.slice(0, 140)}`);
+      err.status = res.status;
+      throw err;
     }
     return res.json();
   }
 
-  async function pwaSyncWithGitHub({ pushWords = false } = {}) {
-    const cfg = loadGitHubConfigLocal();
-    if (!cfg.repo || !cfg.token) {
-      return { ok: false, unconfigured: true, message: 'Chưa cấu hình GitHub Repo / Token' };
-    }
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-      return { ok: false, offline: true, message: 'Đang offline — dữ liệu đã lưu tạm trên máy' };
-    }
-
+  async function pwaSyncWithGitHubOnce(cfg, { pushWords = false, includeReport = true } = {}) {
     await ensureStaticAssets();
     const meta = loadSyncMeta();
+    const deckHashes = { ...(meta.lastDeckHashes || {}) };
+    const dirtyDecks = new Set(Array.isArray(meta.dirtyDecks) ? meta.dirtyDecks : []);
+    const deletedDecks = new Set(Array.isArray(meta.deletedDecks) ? meta.deletedDecks : []);
 
-    // 1. Sync HSK 1 3.0.md
-    const remoteWords = await ghFetchFile(cfg, WORDS_FILENAME);
-    let wordsText = loadLocalWordsMd();
+    // 1. Discover & sync ALL *.md decks (iPhone PWA <-> GitHub)
+    const decksMap = loadLocalDecksMap();
+    const remoteDecks = await ghListRootDecks(cfg);
+    let wordsPushed = false;
 
-    if ((pushWords || meta.wordsDirty) && wordsText.trim()) {
-      if (!remoteWords.exists || remoteWords.content.trim() !== wordsText.trim()) {
-        await ghPutFile(cfg, WORDS_FILENAME, wordsText, 'sync(ios): update HSK 1 3.0.md', remoteWords.sha);
+    // Propagate explicit local deck deletions
+    for (const delName of Array.from(deletedDecks)) {
+      const cleanDel = sanitizeDeckFilename(delName);
+      if (!cleanDel || cleanDel in decksMap) {
+        deletedDecks.delete(delName);
+        continue;
       }
-      meta.wordsDirty = false;
-    } else if (remoteWords.exists && remoteWords.content.trim()) {
-      wordsText = remoteWords.content;
-      saveLocalWordsMd(wordsText, false);
+      if (remoteDecks.includes(cleanDel)) {
+        const rfile = await ghFetchFile(cfg, cleanDel);
+        if (rfile.exists && rfile.sha) {
+          await ghDeleteFile(cfg, cleanDel, `sync(ios): delete deck ${cleanDel}`, rfile.sha);
+          wordsPushed = true;
+        }
+      }
+      delete deckHashes[cleanDel];
+      deletedDecks.delete(delName);
     }
 
-    const activeWords = parseWordsMarkdown(wordsText);
+    const allDeckNames = Array.from(
+      new Set([...Object.keys(decksMap), ...remoteDecks, DEFAULT_DECK])
+    )
+      .filter((d) => !deletedDecks.has(d))
+      .sort(compareNaturalDeck);
+
+    for (const dname of allDeckNames) {
+      const localExists = dname in decksMap;
+      let localText = localExists ? decksMap[dname] : '';
+      const remoteFile = await ghFetchFile(cfg, dname);
+      const remoteExists = remoteFile.exists;
+      const remoteText = remoteExists ? remoteFile.content : '';
+
+      if (!localExists && !remoteExists) continue;
+
+      let localHash = textHash(localText);
+      const remoteHash = textHash(remoteText);
+      const baseHash = deckHashes[dname] || null;
+
+      if (!localExists && remoteExists) {
+        decksMap[dname] = remoteText;
+        localText = remoteText;
+        localHash = remoteHash;
+      } else if (localExists && !remoteExists) {
+        await ghPutFile(cfg, dname, localText, `sync(ios): add ${dname}`, null);
+        wordsPushed = true;
+      } else if (localHash !== remoteHash) {
+        const hasLocal = Boolean(localText.trim());
+        const hasRemote = Boolean(remoteText.trim());
+        if (!hasLocal && hasRemote) {
+          decksMap[dname] = remoteText;
+          localText = remoteText;
+          localHash = remoteHash;
+        } else if (hasLocal && !hasRemote) {
+          await ghPutFile(cfg, dname, localText, `sync(ios): update ${dname}`, remoteFile.sha);
+          wordsPushed = true;
+        } else if (hasLocal && hasRemote) {
+          const localChanged = Boolean(
+            pushWords || meta.wordsDirty || dirtyDecks.has(dname) || (baseHash && localHash !== baseHash)
+          );
+          const remoteChanged = Boolean(baseHash && remoteHash !== baseHash);
+          if (!baseHash || (localChanged && remoteChanged)) {
+            const mergedText = mergeWordsMarkdown(localText, remoteText);
+            if (mergedText.trim() !== localText.trim()) {
+              decksMap[dname] = mergedText;
+              localText = mergedText;
+            }
+            localHash = textHash(localText);
+            if (localText.trim() !== remoteText.trim()) {
+              await ghPutFile(cfg, dname, localText, `sync(ios): merge ${dname}`, remoteFile.sha);
+              wordsPushed = true;
+            }
+          } else if (localChanged) {
+            await ghPutFile(cfg, dname, localText, `sync(ios): update ${dname}`, remoteFile.sha);
+            wordsPushed = true;
+          } else {
+            decksMap[dname] = remoteText;
+            localText = remoteText;
+            localHash = remoteHash;
+          }
+        }
+      }
+      deckHashes[dname] = localHash;
+      dirtyDecks.delete(dname);
+    }
+
+    saveLocalDecksMap(decksMap);
+    meta.wordsDirty = false;
+    meta.dirtyDecks = [];
+    meta.deletedDecks = Array.from(deletedDecks);
+    meta.lastDeckHashes = deckHashes;
+    meta.lastWordsHash = deckHashes[DEFAULT_DECK] || null;
+
+    const { allWords: activeWords } = parseAllLocalDecks();
 
     // 2. Sync progress.json with per-skill conflict-free merge
     const remoteProgFile = await ghFetchFile(cfg, PROGRESS_JSON_NAME);
@@ -1381,12 +1778,13 @@
 
     saveLocalProgress(merged, false);
 
-    // Check if we should push progress.json & progress.md back to GitHub
+    // Push progress.json if changed (auto-compact JSON at >= 500 records)
     const needsPush =
       !remoteProg || meta.dirty || stableCoreSignature(merged) !== stableCoreSignature(remoteProg);
 
     if (needsPush) {
-      const jsonStr = JSON.stringify(merged, null, 2);
+      const recCount = Object.keys(merged.records || {}).length;
+      const jsonStr = recCount >= 500 ? JSON.stringify(merged) : JSON.stringify(merged, null, 2);
       await ghPutFile(
         cfg,
         PROGRESS_JSON_NAME,
@@ -1394,29 +1792,61 @@
         'sync(ios): update FSRS progress.json',
         remoteProgFile.sha
       );
+    }
 
-      // Regenerate & push progress.md so GitHub & PC stay in perfect sync
+    let reportDirty = Boolean(meta.reportDirty) || needsPush || wordsPushed;
+    let reportPushed = false;
+    if (includeReport && reportDirty) {
       const remoteMdFile = await ghFetchFile(cfg, PROGRESS_MD_NAME);
       const mdStr = generateProgressMarkdown(merged, activeWords, new Date());
-      await ghPutFile(
-        cfg,
-        PROGRESS_MD_NAME,
-        mdStr,
-        'sync(ios): update progress.md report',
-        remoteMdFile.sha
-      );
+      if (!remoteMdFile.exists || remoteMdFile.content.trim() !== mdStr.trim()) {
+        await ghPutFile(
+          cfg,
+          PROGRESS_MD_NAME,
+          mdStr,
+          'sync(ios): update progress.md report',
+          remoteMdFile.sha
+        );
+        reportPushed = true;
+      }
+      reportDirty = false;
     }
 
     meta.dirty = false;
+    meta.reportDirty = reportDirty;
     meta.lastSyncAt = formatLocalIso();
     saveSyncMeta(meta);
 
     return {
       ok: true,
       pushed: needsPush,
+      reportPushed,
+      decks: Object.keys(decksMap).sort(compareNaturalDeck),
       wordsCount: activeWords.length,
       lastSyncAt: meta.lastSyncAt
     };
+  }
+
+  async function pwaSyncWithGitHub({ pushWords = false, includeReport = true } = {}) {
+    const cfg = loadGitHubConfigLocal();
+    if (!cfg.repo || !cfg.token) {
+      return { ok: false, unconfigured: true, message: 'Chưa cấu hình GitHub Repo / Token' };
+    }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return { ok: false, offline: true, message: 'Đang offline — dữ liệu đã lưu tạm trên máy' };
+    }
+
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        return await pwaSyncWithGitHubOnce(cfg, { pushWords, includeReport });
+      } catch (err) {
+        if (err && err.status === 409 && attempt < 2) {
+          await new Promise((r) => setTimeout(r, 350 * (attempt + 1)));
+          continue;
+        }
+        throw err;
+      }
+    }
   }
 
   // ---- Unified Public Adapter (PC server.py <-> Standalone iOS PWA) ----
@@ -1458,12 +1888,75 @@
   const BackendAdapter = {
     detectMode,
     getMode: () => mode,
+    deckLabel,
+    DEFAULT_DECK,
 
-    async getState() {
+    async getState(deck = '__ALL__') {
       if (mode === 'pc') {
-        return apiJson('/api/state', { cache: 'no-store' });
+        const q = deck && deck !== '__ALL__' ? `?deck=${encodeURIComponent(deck)}` : '';
+        return apiJson(`/api/state${q}`, { cache: 'no-store' });
       }
-      return pwaGetState();
+      return pwaGetState(deck);
+    },
+
+    async getDecks() {
+      if (mode === 'pc') {
+        const data = await apiJson('/api/decks', { cache: 'no-store' });
+        return data.decks || [];
+      }
+      await bootstrapPwaData();
+      return parseAllLocalDecks().deckSummaries;
+    },
+
+    async createDeck(name, content = '') {
+      if (mode === 'pc') {
+        return apiJson('/api/decks', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'create', name, content })
+        });
+      }
+      const clean = sanitizeDeckFilename(name);
+      if (!clean) throw new Error('Tên bộ từ không hợp lệ (VD: HSK 2 3.0)');
+      const map = loadLocalDecksMap();
+      if (!(clean in map)) {
+        map[clean] = String(content || '');
+        saveLocalDecksMap(map);
+        const meta = loadSyncMeta();
+        meta.wordsDirty = true;
+        const dirtyDecks = new Set(Array.isArray(meta.dirtyDecks) ? meta.dirtyDecks : []);
+        dirtyDecks.add(clean);
+        meta.dirtyDecks = Array.from(dirtyDecks);
+        if (Array.isArray(meta.deletedDecks)) {
+          meta.deletedDecks = meta.deletedDecks.filter((d) => d !== clean);
+        }
+        saveSyncMeta(meta);
+      }
+      return { ok: true, deck: clean, label: deckLabel(clean), decks: parseAllLocalDecks().deckSummaries };
+    },
+
+    async deleteDeck(deck) {
+      if (mode === 'pc') {
+        return apiJson('/api/decks', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'delete', deck })
+        });
+      }
+      const clean = sanitizeDeckFilename(deck);
+      if (!clean) throw new Error('Tên bộ từ không hợp lệ');
+      const map = loadLocalDecksMap();
+      const keys = Object.keys(map);
+      if (keys.length <= 1) throw new Error('Không thể xóa bộ từ duy nhất còn lại');
+      delete map[clean];
+      saveLocalDecksMap(map);
+      const meta = loadSyncMeta();
+      const dels = new Set(Array.isArray(meta.deletedDecks) ? meta.deletedDecks : []);
+      dels.add(clean);
+      meta.deletedDecks = Array.from(dels);
+      if (meta.lastDeckHashes) delete meta.lastDeckHashes[clean];
+      saveSyncMeta(meta);
+      return { ok: true, deleted: clean, decks: parseAllLocalDecks().deckSummaries };
     },
 
     async submitReview(payload) {
@@ -1511,25 +2004,26 @@
       return pwaResetWord(hanzi, skill);
     },
 
-    async getWordsMarkdown() {
+    async getWordsMarkdown(deck = DEFAULT_DECK) {
       if (mode === 'pc') {
-        const data = await apiJson('/api/words-md', { cache: 'no-store' });
+        const q = deck ? `?deck=${encodeURIComponent(deck)}` : '';
+        const data = await apiJson(`/api/words-md${q}`, { cache: 'no-store' });
         return data.content || '';
       }
       await bootstrapPwaData();
-      return loadLocalWordsMd();
+      return loadLocalWordsMd(deck);
     },
 
-    async saveWordsMarkdown(content) {
+    async saveWordsMarkdown(content, deck = DEFAULT_DECK) {
       if (mode === 'pc') {
         return apiJson('/api/words-md', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ content })
+          body: JSON.stringify({ deck, content })
         });
       }
-      saveLocalWordsMd(content, true);
-      return { ok: true };
+      saveLocalWordsMd(content, true, deck);
+      return { ok: true, deck, decks: parseAllLocalDecks().deckSummaries };
     },
 
     async getGitHubConfig() {

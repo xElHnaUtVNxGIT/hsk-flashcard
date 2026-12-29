@@ -30,12 +30,15 @@
       <div class="topbar-left">
         <span class="brand-mark" aria-hidden="true">汉</span>
         <div class="brand-info">
-          <div class="brand-title">HSK 1 3.0</div>
-          <div class="brand-meta" id="headerMeta">Đang tải E:\HSK\HSK 1 3.0.md...</div>
+          <div class="brand-title" id="brandTitle">HSK 3.0</div>
+          <div class="brand-meta" id="headerMeta">Đang tải danh sách bộ từ...</div>
         </div>
       </div>
 
       <div class="topbar-right">
+        <select id="deckFilterSelect" class="preset-select deck-select" title="Chọn bộ từ vựng để học (Tất cả hoặc từng file .md)">
+          <option value="__ALL__">📚 Tất cả bộ từ</option>
+        </select>
         <select id="sessionPresetSelect" class="preset-select" title="Giới hạn thời lượng & số thẻ mỗi buổi">
           <option value="15">15p · 3 mới / 15 ôn</option>
           <option value="30" selected>30p · 6 mới / 30 ôn</option>
@@ -99,20 +102,30 @@
         <div class="stats-summary" id="statsSummary"></div>
         <div class="forecast-section" id="statsForecast"></div>
 
-        <div class="table-wrap" id="statsWordsPane">
-          <table class="stats-table">
-            <thead>
-              <tr>
-                <th>Chữ Hán</th>
-                <th>Pinyin &amp; Nghĩa</th>
-                <th>Đọc (Chữ→Pinyin)</th>
-                <th>Viết (Pinyin→Chữ)</th>
-                <th>Đúng / Tổng</th>
-                <th></th>
-              </tr>
-            </thead>
-            <tbody id="statsTableBody"></tbody>
-          </table>
+        <div id="statsWordsPane">
+          <div class="stats-toolbar">
+            <input type="search" id="statsSearchInput" class="text-input stats-search-input" placeholder="Tìm chữ Hán, Pinyin, nghĩa..." autocomplete="off" />
+            <div class="stats-pager hidden" id="statsPagination">
+              <button type="button" class="btn ghost sm" id="statsPrevPageBtn">← Trước</button>
+              <span class="muted sm-text" id="statsPageInfo">1 / 1</span>
+              <button type="button" class="btn ghost sm" id="statsNextPageBtn">Sau →</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="stats-table">
+              <thead>
+                <tr>
+                  <th>Chữ Hán</th>
+                  <th>Pinyin &amp; Nghĩa</th>
+                  <th>Đọc (Chữ→Pinyin)</th>
+                  <th>Viết (Pinyin→Chữ)</th>
+                  <th>Đúng / Tổng</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody id="statsTableBody"></tbody>
+            </table>
+          </div>
         </div>
 
         <div class="table-wrap hidden" id="statsRadicalsPane">
@@ -147,7 +160,7 @@
       <div class="modal-body">
         <div class="modal-tabs" role="tablist">
           <button type="button" class="tab-btn active" id="syncTabGitHub" role="tab">☁ Đồng bộ GitHub</button>
-          <button type="button" class="tab-btn" id="syncTabWords" role="tab">✎ Sửa HSK 1 3.0.md</button>
+          <button type="button" class="tab-btn" id="syncTabWords" role="tab">✎ Bộ từ (.md)</button>
         </div>
 
         <!-- Pane 1: GitHub Sync Config -->
@@ -194,14 +207,23 @@
           </div>
         </div>
 
-        <!-- Pane 2: Direct HSK 1 3.0.md Editor (handy on iPhone!) -->
+        <!-- Pane 2: Multi-Deck Markdown Editor & Deck Manager (PC & iPhone) -->
         <div id="syncPaneWords" class="hidden">
-          <p class="muted sm-text" style="margin-top:0">
-            Mỗi dòng 1 từ (<code>Chữ Hán</code>, <code>Chữ Hán | nghĩa</code> hoặc <code>Chữ Hán：pinyin：nghĩa</code>). Lưu xong sẽ tự đồng bộ lên GitHub nếu đã bật.
+          <div class="deck-manager-bar">
+            <select id="editorDeckSelect" class="preset-select deck-editor-select" title="Chọn bộ từ để xem/sửa"></select>
+            <button type="button" class="btn secondary sm" id="toggleNewDeckBtn">+ Bộ mới</button>
+            <button type="button" class="btn danger sm hidden" id="deleteDeckBtn" title="Xóa bộ từ đang chọn">Xóa</button>
+          </div>
+          <div id="newDeckBar" class="new-deck-bar hidden">
+            <input type="text" id="newDeckNameInput" class="text-input" placeholder="Tên bộ từ mới (VD: HSK 2 3.0)" autocomplete="off" />
+            <button type="button" class="btn primary sm" id="createDeckConfirmBtn">Tạo file .md</button>
+          </div>
+          <p class="muted sm-text" style="margin:6px 0 8px">
+            Đang sửa <code id="editorDeckFilename">HSK 1 3.0.md</code> · Mỗi dòng 1 từ (<code>Chữ Hán</code>, <code>Chữ Hán | nghĩa</code> hoặc <code>Chữ Hán：pinyin：nghĩa</code>).
           </p>
-          <textarea id="wordsMdEditor" class="words-textarea" rows="12" spellcheck="false" placeholder="你好&#10;谢谢&#10;女朋友 | bạn gái"></textarea>
+          <textarea id="wordsMdEditor" class="words-textarea" rows="11" spellcheck="false" placeholder="你好&#10;谢谢&#10;女朋友 | bạn gái"></textarea>
           <div class="action-row" style="justify-content:flex-end; margin-top:10px;">
-            <button type="button" class="btn primary sm" id="saveWordsMdBtn">Lưu danh sách từ</button>
+            <button type="button" class="btn primary sm" id="saveWordsMdBtn">Lưu bộ từ</button>
           </div>
         </div>
       </div>
