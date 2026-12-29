@@ -1,0 +1,13 @@
+# Secrets & local runtime files (NEVER commit token!)
+github_sync.json
+__pycache__/
+*.pyc
+*.tmp
+progress.v1.bak.json
+.DS_Store
+Thumbs.db
+
+# Personal study data (synced exclusively via Private data repo, never committed to Public UI repo)
+HSK 1 3.0.md
+progress.json
+progress.md

@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="vi" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; connect-src 'self' https://api.github.com https://cdn.jsdelivr.net https://translate.googleapis.com; object-src 'none'; base-uri 'self'; form-action 'self'" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#18181b" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="HSK 1 3.0" />
+  <link rel="manifest" href="manifest.json" />
+  <link rel="apple-touch-icon" sizes="180x180" href="icons/apple-touch-icon.png" />
+  <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png" />
+  <title>HSK 1 3.0 — Flashcard Đọc & Viết</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Noto+Sans+SC:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="css/styles.css" />
+  <!-- Self-hosted libraries (zero third-party JS execution / offline-ready) -->
+  <script defer src="js/vendor/pinyin-pro.min.js"></script>
+  <script defer src="js/vendor/hanzi-writer.min.js"></script>
+  <!-- Dual-mode engine (PC server.py or Standalone iOS PWA + GitHub 2-way sync) -->
+  <script defer src="js/engine.js"></script>
+  <script defer src="js/app.js"></script>
+</head>
+<body>
+  <div class="shell">
+    <!-- Minimal Header -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <span class="brand-mark" aria-hidden="true">汉</span>
+        <div class="brand-info">
+          <div class="brand-title">HSK 1 3.0</div>
+          <div class="brand-meta" id="headerMeta">Đang tải E:\HSK\HSK 1 3.0.md...</div>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <select id="sessionPresetSelect" class="preset-select" title="Giới hạn thời lượng & số thẻ mỗi buổi">
+          <option value="15">15p · 3 mới / 15 ôn</option>
+          <option value="30" selected>30p · 6 mới / 30 ôn</option>
+          <option value="45">45p · 9 mới / 45 ôn</option>
+          <option value="0">Không giới hạn</option>
+        </select>
+        <label class="tone-toggle" title="Bật/tắt kiểm tra thanh điệu khi gõ Pinyin">
+          <input type="checkbox" id="strictToneToggle" checked />
+          <span>Chấm thanh điệu</span>
+        </label>
+        <button type="button" class="btn ghost sm" id="reloadMdBtn" title="Đọc lại danh sách từ & đồng bộ">↻ Tải lại</button>
+        <button type="button" class="btn ghost sm sync-btn" id="openSyncBtn" title="Đồng bộ 2 chiều GitHub (PC ↔ iPhone) & Sửa từ vựng">☁ Đồng bộ</button>
+        <button type="button" class="btn ghost sm" id="openStatsBtn">Thống kê</button>
+        <button type="button" class="icon-btn" id="themeBtn" title="Đổi giao diện Sáng / Tối" aria-label="Đổi giao diện">☾</button>
+      </div>
+    </header>
+
+    <!-- Single-Focus Flashcard Stage -->
+    <main class="stage-wrap">
+      <div class="session-bar">
+        <span class="session-pill" id="sessionModePill">—</span>
+        <div class="session-bar-right">
+          <span class="timer-pill" id="sessionTimerPill" title="Đồng hồ mềm: hết giờ sẽ chỉ ôn nốt thẻ vừa quên rồi kết thúc">⏱ 00:00 / 30:00</span>
+          <span class="session-counter" id="sessionCounter">0 / 0</span>
+        </div>
+      </div>
+      <div class="progress-track">
+        <div class="progress-fill" id="sessionProgressFill" style="width: 0%"></div>
+      </div>
+
+      <section class="card" id="cardStage" aria-live="polite">
+        <div class="center-state">Đang kết nối tới server cục bộ...</div>
+      </section>
+
+      <footer class="hint-footer" id="hintFooter">
+        <span><kbd>Enter</kbd> Kiểm tra / Tiếp tục</span>
+        <span><kbd>1</kbd>–<kbd>4</kbd> Chỉnh mức FSRS</span>
+        <span><kbd>M</kbd> Hiện nghĩa</span>
+        <span><kbd>R</kbd> Nghe phát âm</span>
+        <span>Hỗ trợ thêm nghĩa: <code>再 | lại</code> hoặc <code>再：zài：lại</code></span>
+      </footer>
+    </main>
+  </div>
+
+  <!-- Compact Stats Modal (reflecting local progress.json / progress.md) -->
+  <div class="modal-overlay hidden" id="statsModal" role="dialog" aria-modal="true" aria-labelledby="statsModalTitle">
+    <div class="modal">
+      <div class="modal-header">
+        <div>
+          <h2 id="statsModalTitle">Thống kê tiến độ FSRS v2 (E:\HSK\progress.json)</h2>
+          <p class="muted sm-text">Tách riêng lịch Đọc &amp; Viết · Tự xuất <code>progress.md</code> · Chốt ngày lúc 04:00 sáng</p>
+        </div>
+        <button type="button" class="icon-btn" id="closeStatsBtn" aria-label="Đóng">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="modal-tabs" role="tablist">
+          <button type="button" class="tab-btn active" id="statsTabWords" role="tab">Từ vựng (FSRS)</button>
+          <button type="button" class="tab-btn" id="statsTabRadicals" role="tab">Bộ thủ (Viết chữ)</button>
+        </div>
+
+        <div class="stats-summary" id="statsSummary"></div>
+        <div class="forecast-section" id="statsForecast"></div>
+
+        <div class="table-wrap" id="statsWordsPane">
+          <table class="stats-table">
+            <thead>
+              <tr>
+                <th>Chữ Hán</th>
+                <th>Pinyin &amp; Nghĩa</th>
+                <th>Đọc (Chữ→Pinyin)</th>
+                <th>Viết (Pinyin→Chữ)</th>
+                <th>Đúng / Tổng</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody id="statsTableBody"></tbody>
+          </table>
+        </div>
+
+        <div class="table-wrap hidden" id="statsRadicalsPane">
+          <table class="stats-table">
+            <thead>
+              <tr>
+                <th>Bộ thủ</th>
+                <th>Tên &amp; Nghĩa</th>
+                <th>Chữ trong bài</th>
+                <th>Viết sạch</th>
+                <th>Sai nét bộ / khác</th>
+                <th>Trạng thái</th>
+              </tr>
+            </thead>
+            <tbody id="radicalsTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Sync & Words Editor Modal (GitHub 2-Way Sync PC <-> iPhone + HSK 1 3.0.md Editor) -->
+  <div class="modal-overlay hidden" id="syncModal" role="dialog" aria-modal="true" aria-labelledby="syncModalTitle">
+    <div class="modal modal-sm">
+      <div class="modal-header">
+        <div>
+          <h2 id="syncModalTitle">Đồng bộ PC ↔ iPhone &amp; Từ vựng</h2>
+          <p class="muted sm-text" id="syncModeSubtitle">Đang kiểm tra chế độ chạy...</p>
+        </div>
+        <button type="button" class="icon-btn" id="closeSyncBtn" aria-label="Đóng">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="modal-tabs" role="tablist">
+          <button type="button" class="tab-btn active" id="syncTabGitHub" role="tab">☁ Đồng bộ GitHub</button>
+          <button type="button" class="tab-btn" id="syncTabWords" role="tab">✎ Sửa HSK 1 3.0.md</button>
+        </div>
+
+        <!-- Pane 1: GitHub Sync Config -->
+        <div id="syncPaneGitHub">
+          <div class="sync-status-box" id="syncStatusBox">Chưa cấu hình đồng bộ GitHub.</div>
+
+          <form id="ghConfigForm" class="sync-form">
+            <div class="form-field">
+              <label for="ghRepoInput">GitHub Private Data Repo (<code>tên-tài-khoản/tên-repo-data</code>)</label>
+              <input type="text" id="ghRepoInput" class="text-input" placeholder="VD: xElHnaUtVNxGIT/hsk-flashcard-data" autocomplete="off" />
+            </div>
+            <div class="form-row-2">
+              <div class="form-field">
+                <label for="ghBranchInput">Nhánh (Branch)</label>
+                <input type="text" id="ghBranchInput" class="text-input" value="main" autocomplete="off" />
+              </div>
+              <div class="form-field form-check-wrap">
+                <label class="tone-toggle" style="width:100%; justify-content:center;">
+                  <input type="checkbox" id="ghAutoSyncCheck" checked />
+                  <span>Tự đồng bộ sau mỗi thẻ</span>
+                </label>
+              </div>
+            </div>
+            <div class="form-field">
+              <label for="ghTokenInput">GitHub Fine-Grained Token <span class="muted sm-text" id="ghTokenHint">(quyền Contents: Read &amp; Write cho riêng repo này)</span></label>
+              <input type="password" id="ghTokenInput" class="text-input" placeholder="github_pat_..." autocomplete="off" />
+            </div>
+
+            <div class="action-row" style="justify-content:flex-start; margin-top:4px;">
+              <button type="submit" class="btn secondary sm">Lưu cấu hình</button>
+              <button type="button" class="btn primary sm" id="syncNowBtn">☁ Đồng bộ ngay</button>
+            </div>
+          </form>
+
+          <hr class="modal-divider" />
+
+          <div class="backup-row">
+            <span class="muted sm-text">Sao lưu / chép tay (không cần mạng):</span>
+            <div class="action-row" style="margin-top:0">
+              <button type="button" class="btn ghost sm" id="exportJsonBtn">⬇ Xuất progress.json</button>
+              <button type="button" class="btn ghost sm" id="importJsonBtn">⬆ Nhập &amp; gộp JSON</button>
+              <input type="file" id="importJsonFile" accept=".json,application/json" hidden />
+            </div>
+          </div>
+        </div>
+
+        <!-- Pane 2: Direct HSK 1 3.0.md Editor (handy on iPhone!) -->
+        <div id="syncPaneWords" class="hidden">
+          <p class="muted sm-text" style="margin-top:0">
+            Mỗi dòng 1 từ (<code>Chữ Hán</code>, <code>Chữ Hán | nghĩa</code> hoặc <code>Chữ Hán：pinyin：nghĩa</code>). Lưu xong sẽ tự đồng bộ lên GitHub nếu đã bật.
+          </p>
+          <textarea id="wordsMdEditor" class="words-textarea" rows="12" spellcheck="false" placeholder="你好&#10;谢谢&#10;女朋友 | bạn gái"></textarea>
+          <div class="action-row" style="justify-content:flex-end; margin-top:10px;">
+            <button type="button" class="btn primary sm" id="saveWordsMdBtn">Lưu danh sách từ</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-host" id="toastHost" aria-live="polite"></div>
+</body>
+</html>
