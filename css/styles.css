@@ -1323,12 +1323,17 @@ kbd {
 .new-deck-bar {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
   margin-top: 8px;
   padding: 8px 10px;
   border-radius: var(--radius-sm);
   background: var(--subtle);
   border: 1px solid var(--border);
+}
+.new-deck-bar .text-input {
+  flex: 1;
+  min-width: 150px;
 }
 
 .stats-toolbar {

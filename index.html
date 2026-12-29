@@ -15,13 +15,13 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Noto+Sans+SC:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="css/styles.css" />
+  <link rel="stylesheet" href="css/styles.css?v=8" />
   <!-- Self-hosted libraries (zero third-party JS execution / offline-ready) -->
-  <script defer src="js/vendor/pinyin-pro.min.js"></script>
-  <script defer src="js/vendor/hanzi-writer.min.js"></script>
+  <script defer src="js/vendor/pinyin-pro.min.js?v=8"></script>
+  <script defer src="js/vendor/hanzi-writer.min.js?v=8"></script>
   <!-- Dual-mode engine (PC server.py or Standalone iOS PWA + GitHub 2-way sync) -->
-  <script defer src="js/engine.js"></script>
-  <script defer src="js/app.js"></script>
+  <script defer src="js/engine.js?v=8"></script>
+  <script defer src="js/app.js?v=8"></script>
 </head>
 <body>
   <div class="shell">
@@ -214,10 +214,10 @@
             <button type="button" class="btn secondary sm" id="toggleNewDeckBtn">+ Bộ mới</button>
             <button type="button" class="btn danger sm hidden" id="deleteDeckBtn" title="Xóa bộ từ đang chọn">Xóa</button>
           </div>
-          <div id="newDeckBar" class="new-deck-bar hidden">
+          <form id="newDeckBar" class="new-deck-bar hidden">
             <input type="text" id="newDeckNameInput" class="text-input" placeholder="Tên bộ từ mới (VD: HSK 2 3.0)" autocomplete="off" />
-            <button type="button" class="btn primary sm" id="createDeckConfirmBtn">Tạo file .md</button>
-          </div>
+            <button type="submit" class="btn primary sm" id="createDeckConfirmBtn">Tạo file .md</button>
+          </form>
           <p class="muted sm-text" style="margin:6px 0 8px">
             Đang sửa <code id="editorDeckFilename">HSK 1 3.0.md</code> · Mỗi dòng 1 từ (<code>Chữ Hán</code>, <code>Chữ Hán | nghĩa</code> hoặc <code>Chữ Hán：pinyin：nghĩa</code>).
           </p>

@@ -2412,8 +2412,8 @@
     const sub = document.getElementById('syncModeSubtitle');
     if (sub) {
       sub.textContent = isPwa
-        ? 'Chế độ Độc lập (iPhone PWA · lưu cục bộ trên máy, hỗ trợ offline)'
-        : 'Chế độ PC Local (E:\\HSK\\server.py · tự cập nhật progress.json & progress.md)';
+        ? 'Chế độ Độc lập (iPhone PWA v2.2 · đa bộ từ, lưu cục bộ & offline)'
+        : 'Chế độ PC Local (server.py v2.2 · đa bộ từ, tự cập nhật progress.json & progress.md)';
     }
 
     const ghTabBtn = document.getElementById('syncTabGitHub');
@@ -2428,33 +2428,37 @@
     wordsPane.classList.toggle('hidden', !isWords);
 
     if (isWords) {
-      const decks = await window.BackendAdapter.getDecks();
-      app.decks = decks;
-      const deckSel = document.getElementById('editorDeckSelect');
-      const delBtn = document.getElementById('deleteDeckBtn');
-      const fnameEl = document.getElementById('editorDeckFilename');
-      const saveBtn = document.getElementById('saveWordsMdBtn');
+      try {
+        const decks = await window.BackendAdapter.getDecks();
+        app.decks = decks;
+        const deckSel = document.getElementById('editorDeckSelect');
+        const delBtn = document.getElementById('deleteDeckBtn');
+        const fnameEl = document.getElementById('editorDeckFilename');
+        const saveBtn = document.getElementById('saveWordsMdBtn');
 
-      if (!decks.some((d) => d.id === app.editorDeck)) {
-        app.editorDeck =
-          app.selectedDeck && app.selectedDeck !== '__ALL__' && decks.some((d) => d.id === app.selectedDeck)
-            ? app.selectedDeck
-            : (decks[0] ? decks[0].id : window.BackendAdapter.DEFAULT_DECK);
+        if (!decks.some((d) => d.id === app.editorDeck)) {
+          app.editorDeck =
+            app.selectedDeck && app.selectedDeck !== '__ALL__' && decks.some((d) => d.id === app.selectedDeck)
+              ? app.selectedDeck
+              : (decks[0] ? decks[0].id : window.BackendAdapter.DEFAULT_DECK);
+        }
+        localStorage.setItem('hsk_editor_deck', app.editorDeck);
+
+        if (deckSel) {
+          deckSel.innerHTML = decks
+            .map((d) => `<option value="${esc(d.id)}">${esc(d.label)} (${d.wordCount} từ)</option>`)
+            .join('');
+          deckSel.value = app.editorDeck;
+        }
+        if (delBtn) delBtn.classList.toggle('hidden', decks.length <= 1);
+        if (fnameEl) fnameEl.textContent = app.editorDeck;
+        if (saveBtn) saveBtn.textContent = `Lưu ${app.editorDeck}`;
+
+        const editor = document.getElementById('wordsMdEditor');
+        editor.value = await window.BackendAdapter.getWordsMarkdown(app.editorDeck);
+      } catch (err) {
+        toast(`Lỗi tải danh sách bộ từ: ${err.message}`);
       }
-      localStorage.setItem('hsk_editor_deck', app.editorDeck);
-
-      if (deckSel) {
-        deckSel.innerHTML = decks
-          .map((d) => `<option value="${esc(d.id)}">${esc(d.label)} (${d.wordCount} từ)</option>`)
-          .join('');
-        deckSel.value = app.editorDeck;
-      }
-      if (delBtn) delBtn.classList.toggle('hidden', decks.length <= 1);
-      if (fnameEl) fnameEl.textContent = app.editorDeck;
-      if (saveBtn) saveBtn.textContent = `Lưu ${app.editorDeck}`;
-
-      const editor = document.getElementById('wordsMdEditor');
-      editor.value = await window.BackendAdapter.getWordsMarkdown(app.editorDeck);
       return;
     }
 
@@ -2505,7 +2509,15 @@
       'serviceWorker' in navigator &&
       (detectedMode === 'pwa' || (location.protocol === 'https:' && location.hostname !== '127.0.0.1' && location.hostname !== 'localhost'))
     ) {
-      navigator.serviceWorker.register('./sw.js').catch(() => {});
+      let swReloading = false;
+      navigator.serviceWorker.addEventListener('controllerchange', () => {
+        if (swReloading) return;
+        swReloading = true;
+        window.location.reload();
+      });
+      navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).then((reg) => {
+        reg.update().catch(() => {});
+      }).catch(() => {});
     }
 
     const deckFilterSelect = document.getElementById('deckFilterSelect');
@@ -2679,7 +2691,8 @@
       });
     }
 
-    async function handleCreateDeck() {
+    async function handleCreateDeck(e) {
+      if (e && typeof e.preventDefault === 'function') e.preventDefault();
       const rawName = (newDeckNameInput ? newDeckNameInput.value : '').trim();
       if (!rawName) {
         toast('Hãy nhập tên bộ từ (VD: HSK 2 3.0)');
@@ -2693,21 +2706,16 @@
         toast(`Đã tạo bộ từ mới: ${res.deck}`);
         await loadFromServer(false, false, { skipAutoSync: true });
         await renderSyncModal();
+        if (app.ghConfigured && app.ghAutoSync) {
+          scheduleBackgroundSync(true, { delayMs: 600, includeReport: true });
+        }
         const editor = document.getElementById('wordsMdEditor');
         if (editor) editor.focus();
       } catch (err) {
         toast(`Lỗi tạo bộ từ: ${err.message}`);
       }
     }
-    if (createDeckConfirmBtn) createDeckConfirmBtn.addEventListener('click', handleCreateDeck);
-    if (newDeckNameInput) {
-      newDeckNameInput.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter') {
-          e.preventDefault();
-          handleCreateDeck();
-        }
-      });
-    }
+    if (newDeckBar) newDeckBar.addEventListener('submit', handleCreateDeck);
 
     const deleteDeckBtn = document.getElementById('deleteDeckBtn');
     if (deleteDeckBtn) {

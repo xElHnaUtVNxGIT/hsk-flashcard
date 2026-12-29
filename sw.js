@@ -5,16 +5,16 @@
    - Never intercepts /api/* or GitHub API requests.
    ========================================================================== */
 
-const CACHE_NAME = 'hsk-pwa-v7';
+const CACHE_NAME = 'hsk-pwa-v8';
 const SHELL_ASSETS = [
   './',
   './index.html',
   './manifest.json',
-  './css/styles.css',
-  './js/vendor/pinyin-pro.min.js',
-  './js/vendor/hanzi-writer.min.js',
-  './js/engine.js',
-  './js/app.js',
+  './css/styles.css?v=8',
+  './js/vendor/pinyin-pro.min.js?v=8',
+  './js/vendor/hanzi-writer.min.js?v=8',
+  './js/engine.js?v=8',
+  './js/app.js?v=8',
   './data/dict_vi.json',
   './data/radicals.json',
   './icons/apple-touch-icon.png',
@@ -25,7 +25,13 @@ const SHELL_ASSETS = [
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME).then((cache) => {
-      return Promise.allSettled(SHELL_ASSETS.map((url) => cache.add(url)));
+      return Promise.allSettled(
+        SHELL_ASSETS.map((url) =>
+          fetch(new Request(url, { cache: 'no-cache' })).then((resp) => {
+            if (resp && resp.ok) return cache.put(url, resp);
+          })
+        )
+      );
     })
   );
   self.skipWaiting();
@@ -74,10 +80,10 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Network-first with cache fallback for same-origin app shell (keeps app fresh when online, works 100% offline)
+  // Network-first with ETag revalidation for same-origin app shell (bypasses GitHub Pages max-age=600 cache)
   if (url.origin === self.location.origin) {
     event.respondWith(
-      fetch(req)
+      fetch(req, { cache: 'no-cache' })
         .then((resp) => {
           if (resp && resp.ok) {
             const copy = resp.clone();
